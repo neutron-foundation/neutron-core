@@ -10,7 +10,7 @@ The launcher resolves the runtime like an engine (`node@^24` means engine `node`
 
 ## Backend to launcher
 
-Requests the launcher forwards to the core host, renumbering IDs: `window.create`, `window.close`, `window.setTitle`, `window.focus`, `webview.navigate`, `webview.executeScript`, `ipc.send`, `dialog.openFile`, `menu.popup`. Results and errors come back unchanged.
+Requests the launcher forwards to the core host, renumbering IDs: `window.create`, `window.close`, `window.setTitle`, `window.focus`, `webview.navigate`, `webview.executeScript`, `ipc.send`, `dialog.openFile`, `menu.popup`, `menu.setApplicationMenu`. Results and errors come back unchanged.
 
 Requests the launcher answers itself:
 
@@ -41,6 +41,7 @@ The tray belongs to the OS, not the engine, so the launcher owns it and it works
 | Event `webview.loaded` | `windowId`, `url` | |
 | Event `window.closed` | `windowId` | The launcher does not quit by itself; the backend decides. |
 | Event `tray.clicked` | none | The tray icon was activated (usually a left click). |
+| Event `menu.clicked` | `id`, `checked` for checkboxes, `windowId` of the focused window if any | Forwarded from the host: an application menu item was chosen. |
 | Event `tray.menuClicked` | `id`, and `checked` (the new state) for checkboxes | A tray menu item was chosen. |
 
 When the backend exits, the launcher quits the host. When the host exits, the launcher ends the backend's stdin and waits up to 5 seconds before killing it.
@@ -50,7 +51,7 @@ When the backend exits, the launcher quits the host. When the host exits, the la
 `sdk/js` is the JavaScript client the Node runtime core preloads. It is plain ES modules with no dependencies.
 
 ```js
-import { app, windows, ipc, dialog, shell, clipboard, notification, tray } from '@neutron/api'
+import { app, windows, ipc, dialog, shell, clipboard, notification, tray, appMenu } from '@neutron/api'
 
 const info = await app.ready()            // resolves with app.ready's params
 const win = await windows.create({ url: 'particle://app/', title: 'Chat', width: 900, height: 640 })
@@ -72,6 +73,8 @@ await clipboard.readText(); await clipboard.writeText('hi')
 await notification.show({ title: 'New message', body: 'From Ada' })
 await tray.set({ icon: 'icon.png', tooltip: 'Chat', menu: [{ id: 'open', label: 'Open' }, { type: 'separator' }, { id: 'quit', label: 'Quit' }] })
 tray.on('click', () => {}); tray.on('menu-click', ({ id, checked }) => {})   // on() returns an unsubscribe function
+await appMenu.set([{ label: 'File', submenu: [{ id: 'new', label: 'New', accelerator: 'CmdOrCtrl+N' }, { role: 'quit' }] }])   // core capability 'app-menu'
+appMenu.on('click', ({ id, checked, window }) => {})
 await tray.remove()
 
 app.on('window-all-closed', () => {})     // default without listeners: app.quit()

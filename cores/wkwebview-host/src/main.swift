@@ -275,6 +275,7 @@ final class Host {
   var nextRequest = 1
   var pending: [Int: ([String: Any]) -> Void] = [:]
   var quitting = false
+  lazy var appMenu = AppMenu(host: self)
 
   init(settings: Settings, channel: Channel) {
     self.settings = settings
@@ -308,7 +309,7 @@ final class Host {
     channel.start(
       onMessage: { message in MainActor.assumeIsolated { self.dispatch(message) } },
       onClose: { MainActor.assumeIsolated { self.quit() } })
-    var caps = ["window", "webview", "ipc", "dialog"]
+    var caps = ["window", "webview", "ipc", "dialog", "app-menu"]
     if settings.testHooks { caps.append("test-hooks") }
     let version =
       Bundle(for: WKWebView.self).object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
@@ -368,6 +369,29 @@ final class Host {
     case "app.quit":
       channel.respond(id)
       quit()
+      return
+    case "menu.setApplicationMenu", "test.appMenu", "test.clickAppMenu":
+      if method != "menu.setApplicationMenu" && !settings.testHooks { return channel.fail(id, "unknown_method", method) }
+      do {
+        switch method {
+        case "menu.setApplicationMenu":
+          try appMenu.set(p["menu"])
+          channel.respond(id)
+        case "test.appMenu":
+          let menu = NSApp.mainMenu.map { appMenu.describe($0) } ?? []
+          channel.respond(id, ["menu": menu])
+        default:
+          guard let path = p["path"] as? [Any] else { throw MenuError(message: "path must be an array") }
+          let indexes = path.compactMap(intValue)
+          guard indexes.count == path.count else { throw MenuError(message: "path must be integers") }
+          try appMenu.click(indexes)
+          channel.respond(id)
+        }
+      } catch let e as MenuError {
+        channel.fail(id, "bad_params", e.message)
+      } catch {
+        channel.fail(id, "internal", "\(error)")
+      }
       return
     case "window.close", "window.setTitle", "window.focus", "webview.navigate", "webview.executeScript",
       "ipc.send", "dialog.openFile":
@@ -535,6 +559,243 @@ final class WindowEntry: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
         replyHandler(nil, text.isEmpty ? "invoke failed" : text)
       }
     }
+  }
+}
+
+// MARK: - Application menu (menu.setApplicationMenu; docs/protocol.md,
+// "Application menu").
+
+struct MenuError: Error {
+  let message: String
+}
+
+// What a chosen item reports. Disabled submenus carry one with an empty id,
+// so that validateMenuItem can disable them.
+final class MenuCommand: NSObject {
+  let id: String
+  let checkbox: Bool
+  let enabled: Bool
+  init(id: String, checkbox: Bool, enabled: Bool) {
+    self.id = id
+    self.checkbox = checkbox
+    self.enabled = enabled
+  }
+}
+
+func functionKey(_ code: Int) -> String { String(Character(UnicodeScalar(UInt32(code))!)) }
+
+// Accelerator key names and the key equivalents AppKit takes for them.
+let namedKeys: [String: String] = {
+  var keys: [String: String] = [
+    "enter": "\r", "return": "\r", "tab": "\t", "space": " ", "backspace": "\u{8}",
+    "delete": functionKey(NSDeleteFunctionKey), "escape": "\u{1b}", "esc": "\u{1b}",
+    "up": functionKey(NSUpArrowFunctionKey), "down": functionKey(NSDownArrowFunctionKey),
+    "left": functionKey(NSLeftArrowFunctionKey), "right": functionKey(NSRightArrowFunctionKey),
+    "home": functionKey(NSHomeFunctionKey), "end": functionKey(NSEndFunctionKey),
+    "pageup": functionKey(NSPageUpFunctionKey), "pagedown": functionKey(NSPageDownFunctionKey), "plus": "+",
+  ]
+  for n in 1...24 { keys["f\(n)"] = functionKey(NSF1FunctionKey + n - 1) }
+  return keys
+}()
+
+// The accelerator's key equivalent (lowercase) and modifiers, or nil.
+func parseAccelerator(_ text: String) -> (String, NSEvent.ModifierFlags)? {
+  var parts = text.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+  // "Ctrl++" ends in the + key.
+  if text.hasSuffix("++") { parts = Array(parts.dropLast(2)) + ["+"] }
+  guard let keyName = parts.popLast(), !keyName.isEmpty else { return nil }
+  var modifiers: NSEvent.ModifierFlags = []
+  for m in parts {
+    switch m.lowercased() {
+    case "cmd", "command", "cmdorctrl", "commandorcontrol", "super", "meta": modifiers.insert(.command)
+    case "ctrl", "control": modifiers.insert(.control)
+    case "alt", "option": modifiers.insert(.option)
+    case "shift": modifiers.insert(.shift)
+    default: return nil
+    }
+  }
+  if let named = namedKeys[keyName.lowercased()] { return (named, modifiers) }
+  guard keyName.count == 1 else { return nil }
+  return (keyName.lowercased(), modifiers)
+}
+
+// Sets an item's key equivalent. With Shift, a letter is given in upper
+// case, as AppKit's own menus do.
+func setKey(_ item: NSMenuItem, _ key: String, _ modifiers: NSEvent.ModifierFlags) {
+  item.keyEquivalent = modifiers.contains(.shift) ? key.uppercased() : key
+  item.keyEquivalentModifierMask = modifiers
+}
+
+struct Role {
+  let label: String
+  let action: Selector
+  let key: String
+  let modifiers: NSEvent.ModifierFlags
+}
+
+let roles: [String: Role] = [
+  "about": Role(label: "About", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), key: "", modifiers: []),
+  "hide": Role(label: "Hide", action: #selector(NSApplication.hide(_:)), key: "h", modifiers: .command),
+  "hideOthers": Role(label: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), key: "h", modifiers: [.command, .option]),
+  "unhide": Role(label: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), key: "", modifiers: []),
+  "quit": Role(label: "Quit", action: #selector(NSApplication.terminate(_:)), key: "q", modifiers: .command),
+  "undo": Role(label: "Undo", action: Selector(("undo:")), key: "z", modifiers: .command),
+  "redo": Role(label: "Redo", action: Selector(("redo:")), key: "z", modifiers: [.command, .shift]),
+  "cut": Role(label: "Cut", action: #selector(NSText.cut(_:)), key: "x", modifiers: .command),
+  "copy": Role(label: "Copy", action: #selector(NSText.copy(_:)), key: "c", modifiers: .command),
+  "paste": Role(label: "Paste", action: #selector(NSText.paste(_:)), key: "v", modifiers: .command),
+  "pasteAndMatchStyle": Role(
+    label: "Paste and Match Style", action: #selector(NSTextView.pasteAsPlainText(_:)), key: "v", modifiers: [.command, .option, .shift]),
+  "delete": Role(label: "Delete", action: #selector(NSText.delete(_:)), key: "", modifiers: []),
+  "selectAll": Role(label: "Select All", action: #selector(NSText.selectAll(_:)), key: "a", modifiers: .command),
+  "minimize": Role(label: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), key: "m", modifiers: .command),
+  "zoom": Role(label: "Zoom", action: #selector(NSWindow.performZoom(_:)), key: "", modifiers: []),
+  "close": Role(label: "Close Window", action: #selector(NSWindow.performClose(_:)), key: "w", modifiers: .command),
+  "front": Role(label: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), key: "", modifiers: []),
+  "togglefullscreen": Role(
+    label: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), key: "f", modifiers: [.command, .control]),
+]
+
+@MainActor
+final class AppMenu: NSObject, NSMenuItemValidation {
+  unowned let host: Host
+  init(host: Host) { self.host = host }
+
+  // menu.setApplicationMenu. Builds the whole menu before replacing the
+  // current one, so a bad menu changes nothing.
+  func set(_ value: Any?) throws {
+    guard let list = value as? [Any] else { throw MenuError(message: "menu must be an array") }
+    var count = 0
+    let items = try build(list, depth: 1, count: &count)
+    if items.contains(where: { $0.submenu == nil }) {
+      throw MenuError(message: "every top-level item of the application menu must be a submenu")
+    }
+    let main = NSMenu()
+    if items.isEmpty {
+      // macOS always has an application menu; keep Quit in it.
+      let app = NSMenuItem()
+      app.submenu = NSMenu()
+      let quit = try roleItem("quit", [:])
+      app.submenu?.addItem(quit)
+      main.addItem(app)
+    }
+    for item in items { main.addItem(item) }
+    NSApp.mainMenu = main
+  }
+
+  func roleItem(_ name: String, _ item: [String: Any]) throws -> NSMenuItem {
+    guard let role = roles[name] else { throw MenuError(message: "unknown menu role \"\(name)\"") }
+    // Role items go up the responder chain (target nil), so AppKit enables
+    // them by what the focused page or window can do. An item without an
+    // action is disabled.
+    let entry = NSMenuItem(title: item["label"] as? String ?? role.label, action: role.action, keyEquivalent: "")
+    setKey(entry, role.key, role.modifiers)
+    try applyAccelerator(item["accelerator"], to: entry)
+    if !boolValue(item["enabled"], true) { entry.action = nil }
+    return entry
+  }
+
+  func applyAccelerator(_ value: Any?, to entry: NSMenuItem) throws {
+    guard let value else { return }
+    guard let text = value as? String, let parsed = parseAccelerator(text) else {
+      throw MenuError(message: "bad accelerator \(jsonText(value))")
+    }
+    setKey(entry, parsed.0, parsed.1)
+  }
+
+  func build(_ list: [Any], depth: Int, count: inout Int) throws -> [NSMenuItem] {
+    if depth > 4 { throw MenuError(message: "menus nest at most 4 deep") }
+    var out: [NSMenuItem] = []
+    for value in list {
+      count += 1
+      if count > 256 { throw MenuError(message: "a menu has at most 256 items") }
+      guard let item = value as? [String: Any] else { throw MenuError(message: "menu items must be objects") }
+      let type = item["type"] as? String ?? "normal"
+      if type == "separator" {
+        out.append(.separator())
+        continue
+      }
+      let enabled = boolValue(item["enabled"], true)
+      if let role = item["role"] {
+        guard let name = role as? String else { throw MenuError(message: "role must be a string") }
+        out.append(try roleItem(name, item))
+        continue
+      }
+      guard let label = item["label"] as? String else { throw MenuError(message: "menu item without a label") }
+      if let sub = item["submenu"] {
+        guard let children = sub as? [Any] else { throw MenuError(message: "submenu must be an array") }
+        let entry = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+        let menu = NSMenu(title: label)
+        for child in try build(children, depth: depth + 1, count: &count) { menu.addItem(child) }
+        entry.submenu = menu
+        if !enabled {
+          entry.target = self
+          entry.action = #selector(chosen(_:))
+          entry.representedObject = MenuCommand(id: "", checkbox: false, enabled: false)
+        }
+        out.append(entry)
+        continue
+      }
+      guard let id = item["id"] as? String, !id.isEmpty, id.utf8.count <= 128 else {
+        throw MenuError(message: "menu item \(jsonText(label)) needs an id")
+      }
+      guard type == "normal" || type == "checkbox" else { throw MenuError(message: "unknown menu item type \(jsonText(type))") }
+      let entry = NSMenuItem(title: label, action: #selector(chosen(_:)), keyEquivalent: "")
+      entry.target = self
+      entry.representedObject = MenuCommand(id: id, checkbox: type == "checkbox", enabled: enabled)
+      if type == "checkbox" { entry.state = boolValue(item["checked"], false) ? .on : .off }
+      try applyAccelerator(item["accelerator"], to: entry)
+      out.append(entry)
+    }
+    return out
+  }
+
+  @objc func chosen(_ sender: NSMenuItem) {
+    guard let command = sender.representedObject as? MenuCommand, !command.id.isEmpty, command.enabled else { return }
+    var params: [String: Any] = ["id": command.id]
+    if command.checkbox {
+      sender.state = sender.state == .on ? .off : .on
+      params["checked"] = sender.state == .on
+    }
+    if let key = NSApp.keyWindow, let entry = host.windows.values.first(where: { $0.window === key }) {
+      params["windowId"] = entry.id
+    }
+    host.channel.event("menu.clicked", params)
+  }
+
+  func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    (item.representedObject as? MenuCommand)?.enabled ?? true
+  }
+
+  // MARK: Test hooks (test.appMenu, test.clickAppMenu).
+
+  func describe(_ menu: NSMenu) -> [[String: Any]] {
+    menu.update()
+    return menu.items.map { item -> [String: Any] in
+      if item.isSeparatorItem { return ["separator": true] }
+      var d: [String: Any] = ["label": item.title, "enabled": item.isEnabled, "checked": item.state == .on]
+      let key = item.keyEquivalent
+      var mask = item.keyEquivalentModifierMask
+      if key != key.lowercased() { mask.insert(.shift) }
+      let names: [(NSEvent.ModifierFlags, String)] = [(.option, "alt"), (.command, "cmd"), (.control, "ctrl"), (.shift, "shift")]
+      d["key"] = namedKeys.filter { $0.value == key && $0.key != "return" && $0.key != "esc" }.first?.key ?? key.lowercased()
+      d["modifiers"] = key.isEmpty ? [] : names.filter { mask.contains($0.0) }.map(\.1)
+      if let sub = item.submenu { d["submenu"] = describe(sub) }
+      return d
+    }
+  }
+
+  func click(_ path: [Int]) throws {
+    var menu = NSApp.mainMenu
+    for (i, index) in path.enumerated() {
+      guard let current = menu, index >= 0, index < current.numberOfItems else { throw MenuError(message: "no item at \(path)") }
+      if i == path.count - 1 {
+        current.performActionForItem(at: index)
+        return
+      }
+      menu = current.item(at: index)?.submenu
+    }
+    throw MenuError(message: "path must not be empty")
   }
 }
 

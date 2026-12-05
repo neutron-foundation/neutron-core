@@ -56,6 +56,7 @@ The controller must not send requests before `core.hello`. It refuses to run a p
 | `ipc.send` | `windowId`, `channel`, `payload` (any JSON) | `{}`; delivered to the page's `neutron.on(channel)` listeners if the page's origin is allowed, otherwise dropped |
 | `dialog.openFile` | `windowId`, optional `title`, `multiple` (false), `directory` (false) | `paths`: array of strings, empty when cancelled. Capability `dialog`. |
 | `menu.popup` | `windowId`, `menu`, optional `x`, `y` (0): the top left corner of the menu in the window's content, in CSS pixels | Answered when the menu closes: `id` of the chosen item, plus `checked` (its new state) for a checkbox, or `{}` when it was dismissed. A newer `menu.popup` dismisses one still open, and so does closing the window. `bad_params` for a malformed menu. Capability `menu`. |
+| `menu.setApplicationMenu` | `menu`: the application menu, an array of submenu items (see "Application menu") | `{}`; replaces the application menu. `bad_params` for a malformed menu, which leaves the current menu as it was. Capability `app-menu`. |
 | `app.quit` | none | `{}`; the host closes every window and exits |
 
 The host also exits when its stdin reaches end of file, so a crashed controller never leaves an engine running.
@@ -68,6 +69,7 @@ The host also exits when its stdin reaches end of file, so a crashed controller 
 | Event `ipc.message` | `windowId`, `channel`, `payload`, `origin` | From the page's `neutron.send`. |
 | Event `webview.loaded` | `windowId`, `url` | Main frame finished loading. |
 | Event `window.closed` | `windowId` | The window is gone. The controller decides whether to quit. |
+| Event `menu.clicked` | `id`, `checked` (the new state) for checkboxes, `windowId` of the focused window when one of this host's windows is focused | An application menu item was chosen, by mouse or by its accelerator. |
 
 ## Page bridge
 
@@ -86,7 +88,7 @@ Payloads must be JSON-serializable.
 
 ## Menus
 
-`menu` is an array of items, nested at most 4 deep and at most 256 items in all. Labels are shown as given.
+`menu` is an array of items, nested at most 4 deep and at most 256 items in all (the application menu counts its top level as the first level). Labels are shown as given.
 
 | Item | Fields |
 | --- | --- |
@@ -94,6 +96,26 @@ Payloads must be JSON-serializable.
 | Checkbox | `type: "checkbox"`, `id`, `label`, optional `enabled`, `checked` (false) |
 | Separator | `type: "separator"` |
 | Submenu | `label`, `submenu` (array of items), optional `enabled` |
+| Role | `role` (see below), optional `label`, `accelerator`, `enabled`. Application menu only. |
+
+Normal and checkbox items may have an `accelerator`, a key combination such as `CmdOrCtrl+Shift+N`: modifiers joined with `+`, then one key. Modifiers: `Cmd` (`Command`), `Ctrl` (`Control`), `CmdOrCtrl` (`CommandOrControl`; Cmd on macOS, Ctrl elsewhere), `Alt` (`Option`), `Shift`, `Super` (`Meta`; Cmd on macOS). Keys: a single printable character, `F1` to `F24`, `Enter` (`Return`), `Tab`, `Space`, `Backspace`, `Delete`, `Escape` (`Esc`), `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Plus`. Names are case-insensitive. In the application menu a malformed accelerator is `bad_params`, and pressing the combination chooses the item; popup and tray menus ignore accelerators.
+
+### Application menu
+
+The particle's menu bar. Every top-level item is a submenu; on macOS the first is the application menu, shown under the app's name. Until a controller sets one, the host shows a default menu with Quit and the standard Edit commands, so copy and paste keys work; an empty array leaves only an application menu with Quit. On macOS the menu belongs to the app and shows whenever one of its windows is focused.
+
+A role item is carried out by the host and never reported. Each has a default label and accelerator, which `label` and `accelerator` replace:
+
+| Role | Does | macOS default |
+| --- | --- | --- |
+| `about` | Shows the standard About panel | About, no key |
+| `hide`, `hideOthers`, `unhide` | Hide the app, hide other apps, show all apps (macOS only; left out elsewhere) | Hide ⌘H, Hide Others ⌥⌘H, Show All |
+| `quit` | Quits, as `app.quit` | Quit ⌘Q |
+| `undo`, `redo`, `cut`, `copy`, `paste`, `pasteAndMatchStyle`, `delete`, `selectAll` | Editing in the focused page | ⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌥⇧⌘V, none, ⌘A |
+| `minimize`, `zoom`, `close`, `front` | The focused window; `front` brings all windows forward | ⌘M, none, ⌘W, none |
+| `togglefullscreen` | The focused window's full screen | ⌃⌘F |
+
+Without `label`, `about`, `hide`, and `quit` show the bare words ("About", "Hide", "Quit"); a controller that knows the app's name passes labels such as "Quit Chat". A checkbox's state flips before `menu.clicked` reports it. To change labels, states, or enabled items, set the whole menu again.
 
 ## `particle://app`
 
@@ -101,7 +123,7 @@ Payloads must be JSON-serializable.
 
 ## Test hooks (test-only)
 
-`--neutron-test-hooks` exists only for tests such as `tests/conformance/run.mjs`; launchers never pass it. With it, the host adds the capability `test-hooks` and accepts one more request, `test.evaluate` (`windowId`, `script`): it evaluates `script` in the window's main frame, in the page's own script world, awaits the result if it is a promise, and returns it as `value` (JSON; `undefined` becomes `null`). A thrown exception or rejection gives an `internal` error. Without the switch, `test.evaluate` gets `unknown_method`. It lets tests drive pages on hosts that have no `devtools` capability.
+`--neutron-test-hooks` exists only for tests such as `tests/conformance/run.mjs`; launchers never pass it. With it, the host adds the capability `test-hooks` and accepts one more request, `test.evaluate` (`windowId`, `script`): it evaluates `script` in the window's main frame, in the page's own script world, awaits the result if it is a promise, and returns it as `value` (JSON; `undefined` becomes `null`). A thrown exception or rejection gives an `internal` error. Hosts with `app-menu` also accept `test.appMenu`, which returns the application menu as built (`menu`: items with `label`, `enabled`, `checked`, `key` (lowercase, or a name such as `f5`), `modifiers` (a sorted array of `alt`, `cmd`, `ctrl`, `shift`), and `submenu`; separators as `{"separator": true}`), and `test.clickAppMenu` (`path`: the item's index at each level), which chooses an item as a click would. Without the switch, these get `unknown_method`. It lets tests drive pages on hosts that have no `devtools` capability.
 
 ## Backend channel
 

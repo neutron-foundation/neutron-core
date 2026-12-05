@@ -228,6 +228,8 @@ const app = strict(new App(), 'app')
 
 const whenReady = api.app.ready().then((info) => {
 	readyInfo = info
+	// A menu set before ready, as some apps do at load time.
+	if (applicationMenu) sendApplicationMenu()
 	try {
 		app.emit('ready', makeEvent(), {})
 	} catch (e) {
@@ -707,9 +709,21 @@ const clipboard = strict(
 
 let nextWireId = 1
 let applicationMenu = null
-// Roles Neutron can carry out itself; other roles leave the item out.
-const ROLES = { quit: 'Quit', close: 'Close Window' }
-const MENU_ITEM_OPTIONS = new Set(['label', 'type', 'id', 'enabled', 'checked', 'visible', 'click', 'submenu', 'role'])
+// Roles a popup or tray menu item can have; Neutron runs them itself.
+const POPUP_ROLES = { quit: 'Quit', close: 'Close Window' }
+// Roles the core carries out in the application menu (docs/protocol.md).
+const NATIVE_ROLES = ['about', 'hide', 'hideOthers', 'unhide', 'quit', 'undo', 'redo', 'cut', 'copy', 'paste', 'pasteAndMatchStyle', 'delete', 'selectAll', 'minimize', 'zoom', 'close', 'front', 'togglefullscreen']
+// Electron matches role names without regard to case.
+const nativeRole = (role) => NATIVE_ROLES.find((r) => r.toLowerCase() === String(role).toLowerCase())
+// Electron's menu roles, expanded into submenus in the application menu.
+const MENU_ROLES = {
+	appmenu: () => [app.getName(), [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }]],
+	filemenu: () => ['File', [{ role: process.platform === 'darwin' ? 'close' : 'quit' }]],
+	editmenu: () => ['Edit', [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'pasteAndMatchStyle' }, { role: 'delete' }, { role: 'selectAll' }]],
+	viewmenu: () => ['View', [{ role: 'togglefullscreen' }]],
+	windowmenu: () => ['Window', [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }]],
+}
+const MENU_ITEM_OPTIONS = new Set(['label', 'type', 'id', 'enabled', 'checked', 'visible', 'click', 'submenu', 'role', 'accelerator'])
 
 class MenuItem {
 	constructor(options = {}) {
@@ -722,10 +736,9 @@ class MenuItem {
 		if (!['normal', 'separator', 'submenu', 'checkbox'].includes(type)) throw notSupported(`MenuItem type '${type}'`)
 		this.type = type
 		this.role = options.role
-		this._omit = options.role !== undefined && !Object.hasOwn(ROLES, options.role)
-		if (this._omit) warn(`MenuItem role '${options.role}' is not supported by Neutron yet; the item is left out`)
 		this.id = options.id
-		this.label = options.label ?? ROLES[options.role] ?? ''
+		this.label = options.label ?? ''
+		this.accelerator = options.accelerator
 		this.enabled = options.enabled !== false
 		this.visible = options.visible !== false
 		this.checked = !!options.checked
@@ -738,18 +751,49 @@ class MenuItem {
 
 const toItem = (item) => (item instanceof MenuItem ? item : new MenuItem(item))
 
-// The menu in wire format; `index` maps wire ids back to items.
-function wireItems(menu, index) {
+// The menu in wire format; `index` maps wire ids back to items. In the
+// application menu (`appMenu`), roles and accelerators go to the core;
+// popup and tray menus run the quit and close roles here and show no
+// accelerators.
+function wireItems(menu, index, appMenu = false) {
 	const out = []
 	for (const item of menu.items) {
-		if (!item.visible || item._omit) continue
+		if (!item.visible) continue
 		if (item.type === 'separator') {
 			out.push({ type: 'separator' })
 			continue
 		}
+		if (item.role !== undefined && item.type !== 'submenu') {
+			const expand = MENU_ROLES[String(item.role).toLowerCase()]
+			const role = nativeRole(item.role)
+			if (appMenu && expand) {
+				const [label, submenu] = expand()
+				out.push({ label: item.label || label, enabled: item.enabled, submenu: wireItems(Menu.buildFromTemplate(submenu), index, true) })
+				continue
+			}
+			if (appMenu && role) {
+				const named = { about: 'About', hide: 'Hide', quit: 'Quit' }[role]
+				const wire = { role, enabled: item.enabled }
+				const label = item.label || (named && `${named} ${app.getName()}`)
+				if (label) wire.label = String(label)
+				if (item.accelerator !== undefined) wire.accelerator = String(item.accelerator)
+				out.push(wire)
+				continue
+			}
+			if (appMenu || !Object.hasOwn(POPUP_ROLES, item.role)) {
+				warn(
+					role && !appMenu
+						? `MenuItem role '${item.role}' works only in the application menu in Neutron; the item is left out`
+						: `MenuItem role '${item.role}' is not supported by Neutron yet; the item is left out`,
+				)
+				continue
+			}
+		}
 		index.set(item._wireId, item)
-		const base = { label: String(item.label), enabled: item.enabled !== false }
-		if (item.type === 'submenu') out.push({ ...base, submenu: wireItems(item.submenu ?? new Menu(), index) })
+		const label = item.label || POPUP_ROLES[item.role] || ''
+		const base = { label: String(label), enabled: item.enabled !== false }
+		if (appMenu && item.accelerator !== undefined && item.type !== 'submenu') base.accelerator = String(item.accelerator)
+		if (item.type === 'submenu') out.push({ ...base, submenu: wireItems(item.submenu ?? new Menu(), index, appMenu) })
 		else if (item.type === 'checkbox') out.push({ ...base, id: item._wireId, type: 'checkbox', checked: !!item.checked })
 		else out.push({ ...base, id: item._wireId })
 	}
@@ -819,15 +863,40 @@ class Menu extends Emitter {
 		for (const item of template) menu.append(item)
 		return menu
 	}
-	// Apps call this unconditionally, so it stores the menu instead of
-	// throwing; Neutron has no application menu bar yet.
+	// The menu is sent as it is now: later changes to its items show after
+	// calling this again. null leaves only the app's Quit item on macOS.
 	static setApplicationMenu(menu) {
+		if (menu !== null && !(menu instanceof Menu)) throw new TypeError('Menu.setApplicationMenu: menu must be a Menu or null')
 		applicationMenu = menu
-		if (menu) warn('Menu.setApplicationMenu: Neutron has no application menu bar yet; the menu is not shown')
+		if (readyInfo) sendApplicationMenu()
 	}
 	static getApplicationMenu() {
 		return applicationMenu
 	}
+}
+
+// Wire ids of the application menu's items, for menu.clicked.
+let appMenuIndex = new Map()
+let appMenuClicks = null
+
+// Sends applicationMenu to the core. Called by setApplicationMenu after
+// ready, and at ready for a menu set before it.
+function sendApplicationMenu() {
+	if (!readyInfo.capabilities?.includes('app-menu')) {
+		if (applicationMenu) warn(`Menu.setApplicationMenu: the ${readyInfo.engine ?? ''} core has no application menu bar; the menu is not shown`)
+		return
+	}
+	appMenuClicks ??= api.appMenu.on('click', ({ id, checked, window }) => runItem(appMenuIndex.get(id), checked, window ? (byNativeId.get(window.id) ?? null) : null))
+	const index = new Map()
+	const items = applicationMenu ? wireItems(applicationMenu, index, true) : []
+	// Electron on macOS ignores top-level items that are not submenus.
+	const menu = items.filter((item) => {
+		if (item.submenu) return true
+		warn('Menu.setApplicationMenu: top-level items that are not submenus are left out by Neutron')
+		return false
+	})
+	appMenuIndex = index
+	api.appMenu.set(menu).catch(report)
 }
 
 // A tray icon must be a PNG inside the particle directory, given as a path.

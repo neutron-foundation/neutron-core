@@ -92,6 +92,13 @@ function onEvent({ event, params }) {
 		case 'webview.loaded':
 			openWindows.get(params.windowId)?.emit('loaded', { url: params.url })
 			break
+		case 'menu.clicked': {
+			const click = { id: params.id }
+			if (params.checked !== undefined) click.checked = params.checked
+			if (params.windowId !== undefined) click.window = openWindows.get(params.windowId)
+			guarded(() => appMenuEmitter.emit('click', click))
+			break
+		}
 		case 'tray.clicked':
 			guarded(() => trayEmitter.emit('click'))
 			break
@@ -266,6 +273,20 @@ export const clipboard = {
 	writeText: (text) => request('clipboard.writeText', { text: String(text) }).then(() => {}),
 }
 
+const appMenuEmitter = new EventEmitter()
+
+// The application menu bar. set() replaces it (an array of submenus; see
+// docs/protocol.md, "Application menu"); needs the core's 'app-menu'
+// capability. Event: 'click' with { id }, plus checked for checkboxes and
+// window when one of the particle's windows is focused.
+export const appMenu = {
+	set: (menu) => request('menu.setApplicationMenu', { menu }).then(() => {}),
+	on: (event, listener) => {
+		appMenuEmitter.on(event, listener)
+		return () => appMenuEmitter.off(event, listener)
+	},
+}
+
 const trayEmitter = new EventEmitter()
 
 // The particle's tray icon. set() creates it or replaces its icon, tooltip,
@@ -292,4 +313,4 @@ export const notification = {
 }
 
 export { NeutronError }
-export default { app, windows, ipc, dialog, shell, clipboard, notification, tray, Window, NeutronError }
+export default { app, windows, ipc, dialog, shell, clipboard, notification, tray, appMenu, Window, NeutronError }

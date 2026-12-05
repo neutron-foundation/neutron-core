@@ -118,6 +118,7 @@ export class FakeLauncher extends EventEmitter {
 			case 'ipc.send':
 			case 'tray.set':
 			case 'tray.remove':
+			case 'menu.setApplicationMenu':
 				return respond({})
 			case 'menu.popup':
 				return respond({}) // dismissed

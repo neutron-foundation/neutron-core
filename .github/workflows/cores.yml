@@ -73,11 +73,17 @@ jobs:
           cat "$core/core.json"
           echo "CORE=$core" >> "$GITHUB_ENV"
       - name: Conformance
+        env:
+          # The menu bar with the conformance test's application menu.
+          NEUTRON_SCREENSHOT: ${{ runner.temp }}/app-menu.png
         run: |
           set -o pipefail
           node tests/conformance/run.mjs "$CORE/neutron-wkwebview-host" | tee result.txt
           node tests/conformance/storage-isolation.mjs "$CORE/neutron-wkwebview-host" | tee -a result.txt
           { echo '### macOS: WKWebView core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: macos-app-menu, path: "${{ runner.temp }}/app-menu.png", if-no-files-found: ignore }
 
   webview2:
     runs-on: windows-2025

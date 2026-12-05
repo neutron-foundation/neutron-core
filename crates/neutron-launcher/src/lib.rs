@@ -53,6 +53,7 @@ const FORWARDED: &[&str] = &[
     "ipc.send",
     "dialog.openFile",
     "menu.popup",
+    "menu.setApplicationMenu",
 ];
 
 /// One side of a framed channel: a writer to the child plus a reader thread
@@ -453,7 +454,7 @@ impl Relay<'_> {
             }
             Message::Event { name, params } => match backend {
                 Some(b) => {
-                    if matches!(name.as_str(), "ipc.message" | "webview.loaded" | "window.closed") {
+                    if matches!(name.as_str(), "ipc.message" | "webview.loaded" | "window.closed" | "menu.clicked") {
                         b.send(&Message::Event { name, params });
                     }
                 }
