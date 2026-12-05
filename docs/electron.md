@@ -36,7 +36,8 @@ Most code runs unchanged. The usual edits:
 - The native window is created by the first `loadURL` or `loadFile`, because the core protocol creates a window together with its URL. Calls before that are remembered (`setTitle`) or applied at creation (`focus`, `show`).
 - `clipboard.readText()` returns a `Promise<string>`, not a string: write `await clipboard.readText()`.
 - Code that used Node in pages (`fs`, `child_process`) moves into `main.js` behind an `ipcMain.handle` channel.
-- Replace unsupported modules (`Menu`, `Tray`, `Notification`, ...) or guard them; requiring `electron` and destructuring them works, using them throws.
+- Give `Menu.popup` an `x` and `y` (Neutron cannot read the cursor position), and `new Tray` the path of a PNG inside the particle directory instead of a `nativeImage`.
+- Replace unsupported modules (`Notification`, `globalShortcut`, ...) or guard them; requiring `electron` and destructuring them works, using them throws.
 - `console.log` in the backend goes to stderr, because stdout carries the protocol.
 
 ## 3. Renderer
@@ -102,6 +103,10 @@ Electron's `invoke` and `send` take any number of arguments; Neutron's take one 
 | `dialog.showOpenDialog([win], { title, properties })` | Returns `{ canceled, filePaths }`. `properties`: `openFile`, `openDirectory`, `multiSelections`; others and other options are ignored with a warning. Without `win`, uses the first open window. |
 | `shell.openExternal(url)` | `https:`, `http:`, and `mailto:` only; others reject (`denied`). |
 | `clipboard.readText()`, `clipboard.writeText(text)` | Asynchronous (return promises). |
+| `Menu.buildFromTemplate(template)`, `new Menu()`, `append`, `insert`, `getMenuItemById`, `items` | Items: `label`, `type` (`normal`, `separator`, `checkbox`, `submenu`; `radio` is shown as a checkbox), `id`, `enabled`, `checked`, `visible`, `click`, `submenu`. `role` works for `quit` and `close`; items with other roles are left out with a warning. Other item options (`accelerator`, `icon`, `sublabel`, ...) are ignored with a warning. |
+| `menu.popup({ window, x, y, callback })` | A popup menu at (`x`, `y`) in the window's content, through the core's `menu.popup` (the core needs the `menu` capability: Chromium yes, system webviews not yet). Without `x` and `y` it opens at the top left. `click(menuItem, browserWindow, event)` runs for the chosen item, and a checkbox's `checked` flips first. Emits `'menu-will-show'` and `'menu-will-close'`. |
+| `Menu.setApplicationMenu(menu)`, `Menu.getApplicationMenu()` | Stored but not shown: Neutron has no application menu bar yet (a warning unless `menu` is `null`). |
+| `new Tray(path)`, `tray.setImage(path)`, `setToolTip`, `setContextMenu(menu)`, `destroy`, `isDestroyed`, `on('click')` | Through the launcher's `tray.set` (see `docs/backend-api.md` for where a tray exists). The icon is a PNG path inside the particle directory, relative to it. One tray per particle. The menu is sent when `setContextMenu` is called, so later item changes show after calling it again, as with Electron on Linux. Tray `click` handlers get no window. The `'click'` bounds and position are zeros. |
 | Renderer: `ipcRenderer.invoke`, `send`, `on`, `once`, `addListener`, `off`, `removeListener`, `removeAllListeners` | `window.neutronElectron.ipcRenderer`. Listeners get `(event, ...args)`; `event.sender` is `ipcRenderer`. |
 | Renderer: `contextBridge.exposeInMainWorld(name, api)` | Defines a read-only `window[name]` and freezes `api` (its top level), so page scripts cannot replace its functions; throws if `window[name]` exists. |
 
@@ -111,10 +116,10 @@ IPC arguments are sent as JSON, in both directions. `undefined` becomes `null`, 
 
 These throw an `Error` whose message names the API and says Neutron does not support it yet (`code: 'ERR_NEUTRON_UNSUPPORTED'`). Requiring and destructuring them works; any use throws.
 
-- Modules: `autoUpdater`, `BaseWindow`, `BrowserView`, `contentTracing`, `crashReporter`, `desktopCapturer`, `globalShortcut`, `inAppPurchase`, `Menu`, `MenuItem`, `MessageChannelMain`, `nativeImage`, `nativeTheme`, `net`, `netLog`, `Notification`, `powerMonitor`, `powerSaveBlocker`, `protocol`, `pushNotifications`, `safeStorage`, `screen`, `session`, `ShareMenu`, `systemPreferences`, `TouchBar`, `Tray`, `utilityProcess`, `View`, the `webContents` module (use `win.webContents`), `WebContentsView`, `webFrameMain`.
+- Modules: `autoUpdater`, `BaseWindow`, `BrowserView`, `contentTracing`, `crashReporter`, `desktopCapturer`, `globalShortcut`, `inAppPurchase`, `MessageChannelMain`, `nativeImage`, `nativeTheme`, `net`, `netLog`, `Notification`, `powerMonitor`, `powerSaveBlocker`, `protocol`, `pushNotifications`, `safeStorage`, `screen`, `session`, `ShareMenu`, `systemPreferences`, `TouchBar`, `utilityProcess`, `View`, the `webContents` module (use `win.webContents`), `WebContentsView`, `webFrameMain`.
 - Renderer modules in the backend: `contextBridge`, `ipcRenderer`, `webFrame`, `webUtils`.
 - Any other name on `require('electron')`, such as `remote`. `electron/main` and `electron/common` resolve to the same module; `electron/renderer` does not resolve in the backend.
-- Every member of `app`, `BrowserWindow`, `webContents`, `ipcMain`, `dialog`, `shell`, and `clipboard` not in the table above, for example `app.dock`, `app.setBadgeCount`, `app.getPath('documents')`, `win.maximize`, `win.setBounds`, `win.webContents.openDevTools`, `dialog.showSaveDialog`, `dialog.showMessageBox`, `shell.openPath`, `clipboard.readImage`. Setting a property these objects do not have (`win.fullScreen = true`, `app.badgeCount = 3`) throws too.
+- Every member of `app`, `BrowserWindow`, `webContents`, `ipcMain`, `dialog`, `shell`, `clipboard`, `Menu`, and `Tray` not in the table above, for example `app.dock`, `app.setBadgeCount`, `app.getPath('documents')`, `win.maximize`, `win.setBounds`, `win.webContents.openDevTools`, `dialog.showSaveDialog`, `dialog.showMessageBox`, `shell.openPath`, `clipboard.readImage`, `tray.popUpContextMenu`, `tray.setTitle`. Setting a property these objects do not have (`win.fullScreen = true`, `app.badgeCount = 3`) throws too.
 - `loadURL` options (`userAgent`, `extraHeaders`, `postData`, ...), and `show()` on a window created with `show: false`.
 - Renderer: `ipcRenderer.sendSync`, `sendToHost`, `postMessage`, `contextBridge.exposeInIsolatedWorld`.
 - Settings that would restrict the page more than Neutron does: `webPreferences.partition`, `session`, `devTools: false`, `javascript: false`. A particle has one profile, and devtools and JavaScript cannot be turned off per window yet.

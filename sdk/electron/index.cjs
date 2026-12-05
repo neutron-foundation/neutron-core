@@ -700,6 +700,197 @@ const clipboard = strict(
 	'clipboard',
 )
 
+// ---- Menu, MenuItem, Tray ----------------------------------------------------
+// Menus go to the core (Menu.popup, menu.popup) or the launcher (Tray,
+// tray.set) in the item format of docs/protocol.md ("Menus"). Each item gets
+// a private wire id; clicks come back by that id and run the item's click.
+
+let nextWireId = 1
+let applicationMenu = null
+// Roles Neutron can carry out itself; other roles leave the item out.
+const ROLES = { quit: 'Quit', close: 'Close Window' }
+const MENU_ITEM_OPTIONS = new Set(['label', 'type', 'id', 'enabled', 'checked', 'visible', 'click', 'submenu', 'role'])
+
+class MenuItem {
+	constructor(options = {}) {
+		for (const key of Object.keys(options)) if (!MENU_ITEM_OPTIONS.has(key)) warn(`MenuItem option '${key}' is ignored by Neutron`)
+		let type = options.type ?? (options.submenu ? 'submenu' : 'normal')
+		if (type === 'radio') {
+			warn("MenuItem type 'radio' is shown as a checkbox by Neutron")
+			type = 'checkbox'
+		}
+		if (!['normal', 'separator', 'submenu', 'checkbox'].includes(type)) throw notSupported(`MenuItem type '${type}'`)
+		this.type = type
+		this.role = options.role
+		this._omit = options.role !== undefined && !Object.hasOwn(ROLES, options.role)
+		if (this._omit) warn(`MenuItem role '${options.role}' is not supported by Neutron yet; the item is left out`)
+		this.id = options.id
+		this.label = options.label ?? ROLES[options.role] ?? ''
+		this.enabled = options.enabled !== false
+		this.visible = options.visible !== false
+		this.checked = !!options.checked
+		this.click = options.click
+		this.submenu = options.submenu == null ? null : options.submenu instanceof Menu ? options.submenu : Menu.buildFromTemplate(options.submenu)
+		this._wireId = `i${nextWireId++}`
+		return strict(this, 'MenuItem')
+	}
+}
+
+const toItem = (item) => (item instanceof MenuItem ? item : new MenuItem(item))
+
+// The menu in wire format; `index` maps wire ids back to items.
+function wireItems(menu, index) {
+	const out = []
+	for (const item of menu.items) {
+		if (!item.visible || item._omit) continue
+		if (item.type === 'separator') {
+			out.push({ type: 'separator' })
+			continue
+		}
+		index.set(item._wireId, item)
+		const base = { label: String(item.label), enabled: item.enabled !== false }
+		if (item.type === 'submenu') out.push({ ...base, submenu: wireItems(item.submenu ?? new Menu(), index) })
+		else if (item.type === 'checkbox') out.push({ ...base, id: item._wireId, type: 'checkbox', checked: !!item.checked })
+		else out.push({ ...base, id: item._wireId })
+	}
+	return out
+}
+
+// Runs a chosen item as Electron does: click(menuItem, browserWindow, event).
+function runItem(item, checked, win) {
+	if (!item) return
+	if (checked !== undefined) item.checked = checked
+	const event = { triggeredByAccelerator: false, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false }
+	try {
+		if (typeof item.click === 'function') item.click(item, win ?? undefined, event)
+		else if (item.role === 'quit') app.quit()
+		else if (item.role === 'close') win?.close()
+	} catch (e) {
+		report(e)
+	}
+}
+
+class Menu extends Emitter {
+	constructor() {
+		super('Menu', ['menu-will-show', 'menu-will-close'])
+		this.items = []
+		return strict(this, 'Menu')
+	}
+	append(item) {
+		this.items.push(toItem(item))
+	}
+	insert(position, item) {
+		this.items.splice(position, 0, toItem(item))
+	}
+	getMenuItemById(id) {
+		for (const item of this.items) {
+			if (item.id === id) return item
+			const found = item.submenu?.getMenuItemById(id)
+			if (found) return found
+		}
+		return null
+	}
+	// Opens at (x, y) in the window's content. Neutron cannot read the
+	// cursor position, so without x and y the menu opens at the top left.
+	popup(options = {}) {
+		let win = options.window
+		if (!win) for (const w of allWindows.values()) if (w._hasNative()) (win ??= w)
+		if (!win || !win._hasNative()) throw new Error('Menu.popup needs a window with a page in Neutron')
+		if (options.x === undefined || options.y === undefined) warn("Menu.popup without x and y opens at the window's top left corner in Neutron")
+		const index = new Map()
+		const items = wireItems(this, index)
+		this.emit('menu-will-show', makeEvent())
+		const done = (choice) => {
+			this.emit('menu-will-close', makeEvent())
+			if (choice) runItem(index.get(choice.id), choice.checked, win)
+			if (typeof options.callback === 'function') options.callback()
+		}
+		win
+			._nativeWindow()
+			.then((native) => native.popupMenu(items, { x: options.x ?? 0, y: options.y ?? 0 }))
+			.then(done, (e) => {
+				report(e)
+				done(null)
+			})
+	}
+	static buildFromTemplate(template) {
+		if (!Array.isArray(template)) throw new TypeError('Menu.buildFromTemplate: template must be an array')
+		const menu = new Menu()
+		for (const item of template) menu.append(item)
+		return menu
+	}
+	// Apps call this unconditionally, so it stores the menu instead of
+	// throwing; Neutron has no application menu bar yet.
+	static setApplicationMenu(menu) {
+		applicationMenu = menu
+		if (menu) warn('Menu.setApplicationMenu: Neutron has no application menu bar yet; the menu is not shown')
+	}
+	static getApplicationMenu() {
+		return applicationMenu
+	}
+}
+
+// A tray icon must be a PNG inside the particle directory, given as a path.
+function trayIcon(image) {
+	if (typeof image !== 'string') throw notSupported('Tray with a nativeImage', 'pass the path of a PNG inside the particle directory')
+	const rel = path.relative(appDir, path.resolve(appDir, image))
+	if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`Tray icon ${image} must be a PNG inside the particle directory ${appDir}`)
+	return rel.split(path.sep).join('/')
+}
+
+let activeTray = null
+
+class Tray extends Emitter {
+	constructor(image) {
+		if (activeTray) throw notSupported('a second Tray', 'a particle has one tray icon')
+		super('Tray', ['click'])
+		this._icon = trayIcon(image)
+		this._tooltip = ''
+		this._menu = null
+		this._index = new Map()
+		this._destroyed = false
+		this._off = [
+			api.tray.on('click', () => this.emit('click', makeEvent(), { x: 0, y: 0, width: 0, height: 0 }, { x: 0, y: 0 })),
+			api.tray.on('menu-click', ({ id, checked }) => runItem(this._index.get(id), checked, null)),
+		]
+		const self = strict(this, 'Tray')
+		activeTray = self
+		this._update()
+		return self
+	}
+	// The menu is sent as it is now. Like Electron on Linux, later changes
+	// to its items show after setContextMenu is called again.
+	_update() {
+		if (this._destroyed) return
+		this._index = new Map()
+		const params = { icon: this._icon, tooltip: this._tooltip, menu: this._menu ? wireItems(this._menu, this._index) : [] }
+		api.tray.set(params).catch(report)
+	}
+	setImage(image) {
+		this._icon = trayIcon(image)
+		this._update()
+	}
+	setToolTip(tooltip) {
+		this._tooltip = String(tooltip)
+		this._update()
+	}
+	setContextMenu(menu) {
+		if (menu !== null && !(menu instanceof Menu)) throw new TypeError('Tray.setContextMenu: menu must be a Menu or null')
+		this._menu = menu
+		this._update()
+	}
+	destroy() {
+		if (this._destroyed) return
+		this._destroyed = true
+		for (const off of this._off) off()
+		activeTray = null
+		api.tray.remove().catch(report)
+	}
+	isDestroyed() {
+		return this._destroyed
+	}
+}
+
 // ---- exports ---------------------------------------------------------------
 // One `exports.X =` per name so `import { X } from 'electron'` works.
 
@@ -709,6 +900,9 @@ exports.ipcMain = ipcMain
 exports.dialog = dialog
 exports.shell = shell
 exports.clipboard = clipboard
+exports.Menu = strict(Menu, 'Menu')
+exports.MenuItem = strict(MenuItem, 'MenuItem')
+exports.Tray = strict(Tray, 'Tray')
 
 exports.autoUpdater = unsupportedModule('autoUpdater')
 exports.BaseWindow = unsupportedModule('BaseWindow')
@@ -718,8 +912,6 @@ exports.crashReporter = unsupportedModule('crashReporter')
 exports.desktopCapturer = unsupportedModule('desktopCapturer')
 exports.globalShortcut = unsupportedModule('globalShortcut')
 exports.inAppPurchase = unsupportedModule('inAppPurchase')
-exports.Menu = unsupportedModule('Menu')
-exports.MenuItem = unsupportedModule('MenuItem')
 exports.MessageChannelMain = unsupportedModule('MessageChannelMain')
 exports.nativeImage = unsupportedModule('nativeImage')
 exports.nativeTheme = unsupportedModule('nativeTheme')
@@ -736,7 +928,6 @@ exports.session = unsupportedModule('session')
 exports.ShareMenu = unsupportedModule('ShareMenu')
 exports.systemPreferences = unsupportedModule('systemPreferences')
 exports.TouchBar = unsupportedModule('TouchBar')
-exports.Tray = unsupportedModule('Tray')
 exports.utilityProcess = unsupportedModule('utilityProcess')
 exports.View = unsupportedModule('View')
 exports.webContents = unsupportedModule('webContents (module)', 'use win.webContents')
