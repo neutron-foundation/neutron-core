@@ -85,8 +85,11 @@ pub fn read_usage(data_dir: &Path) -> io::Result<HashMap<String, u64>> {
 pub fn gc_candidates(installed: &[InstalledCore], usage: &HashMap<String, u64>, now: u64, max_age: u64, manifest: Option<&Manifest>) -> Vec<InstalledCore> {
     let version = |c: &InstalledCore| EngineVersion::parse(&c.info.version);
     let key = |c: &InstalledCore| (c.info.engine.clone(), version(c).map(|v| v.0[0]));
+    // Also pulled: cores in the store's revocation list, which records
+    // revocations from every channel, not only `manifest`'s.
     let pulled = |c: &InstalledCore| {
-        manifest.is_some_and(|m| {
+        Store::is_revoked(c)
+            || manifest.is_some_and(|m| {
             m.cores
                 .iter()
                 .any(|r| r.engine == c.info.engine && EngineVersion::parse(&r.version) == version(c) && (r.insecure || r.rollout == 0))
@@ -240,6 +243,18 @@ mod tests {
         fs::write(usage_file(&data, "com.example.old").unwrap(), "{ truncated").unwrap();
         assert!(collect_garbage(&store, &data, NOW, &m).is_err());
         assert_eq!(store.list().len(), 7);
+    }
+
+    #[test]
+    fn gc_does_not_keep_a_core_revoked_by_another_channel() {
+        let tmp = tempdir();
+        let store = Store::new(vec![tmp.join("cores")]);
+        for v in ["156.0.1.1", "156.0.2.1", "156.0.3.1"] {
+            install(&tmp, &store, "chromium", v);
+        }
+        fs::write(tmp.join("cores").join(neutron_manager::REVOKED_FILE), r#"["chromium-156.0.2.1"]"#).unwrap();
+        let candidates = gc_candidates(&store.list(), &HashMap::new(), NOW, GC_AGE, None);
+        assert_eq!(versions(&candidates), vec!["chromium-156.0.2.1"]);
     }
 
     #[test]

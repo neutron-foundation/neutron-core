@@ -126,6 +126,10 @@ For each (engine, major version) with an installed core, the client targets the 
 
 `record_revocations(root, manifest)` adds the manifest's insecure releases to `revoked.json` in a store root, a JSON array of core directory names. Call it with every accepted manifest. Entries are never removed. `Store::resolve` skips every core listed there, so the launcher refuses a revoked core even offline and when no good copy is installed; its error names the core as revoked. `insecure_installed` lists installed insecure cores with their advisory, so the CLI can warn.
 
+## Channels
+
+`install_core` records the channel each core came from in `<root>/channels.json` (core directory name to channel). `plan_core_updates` only considers cores from the manifest's channel, plus cores with no record (installed by hand), so a newer beta core does not stop stable's updates after a switch to stable. `channels_in_use` lists the channels installed cores came from; the updater should fetch each one's manifest, plan and record revocations with it, so a core from a channel the user left is still updated and revoked. Revocations from every channel land in the same `revoked.json`, and garbage collection treats a core listed there as pulled.
+
 ## Usage tracking and garbage collection
 
 Each time the launcher starts a particle on a core, it records the use in `<data>/particles/<id>/core-usage.json`:
@@ -142,12 +146,12 @@ Entries older than 14 days are pruned when the file is written. An installed cor
 
 `collect_garbage` requires a verified manifest, so an attacker who blocks the manifest fetch cannot make it keep an insecure core as the rollback copy and delete the good one. A usage file that exists but cannot be read or parsed stops collection instead of counting as no use. Uses more than a day in the future are ignored, so a bogus timestamp cannot pin a core forever.
 
+While a particle runs, the launcher holds a lease on its engine core and its runtime core (`InstalledCore::lease`, a shared lock on `core.json`). `Store::remove` takes the exclusive lock without waiting and fails with *resource busy* while any lease exists, whichever user holds it and however long the particle has run. It renames the core to a dot-prefixed name under the lock before deleting it, so no launcher can lease it in between. Garbage collection and rollback both go through `Store::remove`; a busy core is reported as failed and retried on the next run.
+
 Removal uses `Store::remove`. A core in the per-machine store that the caller cannot remove (no administrator rights) is reported as failed rather than aborting the collection.
 
 ## Known gaps
 
-- "In use" is a launch timestamp in the caller's data directory. A particle that has run for more than 14 days, or one another user started from the per-machine store, does not keep its core from collection or rollback. A per-core lock that the launcher holds while a particle runs is planned.
-- A core from another channel (for example beta, after switching to stable) is not tracked: the channel each core came from is not recorded.
 - Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
 - Particle installs keep no rollback copy, and refuse nothing older than the installed version.
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.

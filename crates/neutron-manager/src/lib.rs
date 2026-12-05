@@ -40,7 +40,33 @@ impl InstalledCore {
     pub fn dir_name(info: &CoreInfo) -> String {
         format!("{}-{}", info.engine, info.version)
     }
+
+    /// Marks the core as in use until the returned lease is dropped. The
+    /// launcher holds one for every core a particle runs on, for the whole
+    /// run; [`Store::remove`] refuses a core with any lease, whichever user
+    /// holds it and however long the particle has been running.
+    ///
+    /// The lease is a shared lock on `core.json`, which works in a read-only
+    /// core and in the per-machine store without write access. Fails with
+    /// [`io::ErrorKind::NotFound`] if the core was removed meanwhile.
+    pub fn lease(&self) -> io::Result<CoreLease> {
+        let file = fs::File::open(self.dir.join("core.json"))?;
+        file.lock_shared()?;
+        // Removal renames the core away while holding the exclusive lock, so
+        // if the path still holds a core now, it stays until we let go.
+        if !self.dir.join("core.json").is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} was removed", self.dir.display()),
+            ));
+        }
+        Ok(CoreLease(file))
+    }
 }
+
+/// A core in use; see [`InstalledCore::lease`]. Dropping it releases the lock.
+#[derive(Debug)]
+pub struct CoreLease(#[allow(dead_code)] fs::File);
 
 /// An engine version as numeric parts, compared part by part. Chromium uses
 /// four parts (`156.0.8078.129`), WebKit and WebView2 vary.
@@ -237,10 +263,43 @@ impl Store {
         read_core(&target).ok_or_else(|| io::Error::other("installed core is unreadable"))
     }
 
-    /// Removes an installed core.
+    /// Removes an installed core. Fails with [`io::ErrorKind::ResourceBusy`]
+    /// while a particle holds a [`CoreLease`] on it.
     pub fn remove(&self, core: &InstalledCore) -> io::Result<()> {
-        make_writable(&core.dir)?;
-        fs::remove_dir_all(&core.dir)
+        let file = fs::File::open(core.dir.join("core.json"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("{} is in use by a running particle", core.dir.display()),
+                ))
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // Rename it out of the store under the lock, so no launcher can lease
+        // it between the check and the removal; list() ignores dot names.
+        let name = core
+            .dir
+            .file_name()
+            .ok_or_else(|| io::Error::other("core directory has no name"))?
+            .to_string_lossy()
+            .into_owned();
+        let trash = core.dir.with_file_name(format!(".{name}.removing"));
+        if trash.exists() {
+            make_writable(&trash)?;
+            fs::remove_dir_all(&trash)?;
+        }
+        // Windows refuses to rename a directory with an open file in it, so
+        // let go first there; a lease taken in between keeps core.json open
+        // and makes the rename fail instead.
+        #[cfg(windows)]
+        drop(file);
+        fs::rename(&core.dir, &trash)?;
+        #[cfg(not(windows))]
+        drop(file);
+        make_writable(&trash)?;
+        fs::remove_dir_all(&trash)
     }
 }
 
@@ -429,6 +488,21 @@ mod tests {
         assert_eq!(pick(json!({ "chromium": "^200" })), None);
         assert!(parse_requirements(json!({}).as_object().unwrap()).is_err());
         assert!(parse_requirements(json!({ "chromium": 156 }).as_object().unwrap()).is_err());
+
+        // A leased core cannot be removed until the lease is dropped.
+        let leased = store
+            .list()
+            .into_iter()
+            .find(|c| c.info.version == "157.0.1.1")
+            .unwrap();
+        let lease = leased.lease().unwrap();
+        let busy = store.remove(&leased).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::ResourceBusy);
+        assert!(leased.dir.join("core.json").is_file());
+        drop(lease);
+        store.remove(&leased).unwrap();
+        assert!(!leased.dir.exists());
+        assert!(leased.lease().is_err());
 
         // A revoked core is never chosen; the next best one in the root is.
         fs::write(root.join(REVOKED_FILE), json!(["chromium-156.0.8078.129"]).to_string()).unwrap();

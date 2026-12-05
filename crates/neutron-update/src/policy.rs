@@ -117,11 +117,22 @@ pub enum Action {
 /// Every installed insecure core is removed once a good core of its engine
 /// and major is installed or planned, whichever version it is. A machine
 /// that runs an insecure core gets the fix regardless of its rollout.
+///
+/// Only cores from `manifest`'s channel take part, plus cores with no
+/// recorded channel (installed by hand). A core from another channel, such
+/// as beta after switching to stable, neither blocks this channel's updates
+/// nor is judged by a manifest that does not list it; plan and record
+/// revocations for it with its own channel's manifest ([`channels_in_use`]).
 pub fn plan_core_updates(manifest: &Manifest, installed: &[InstalledCore], platform: &str, machine: &MachineId) -> Vec<Action> {
     let mut groups: BTreeMap<(String, u64), Vec<&InstalledCore>> = BTreeMap::new();
     for core in installed {
         if let Some(m) = major(&core.info.version) {
-            groups.entry((core.info.engine.clone(), m)).or_default().push(core);
+            // Every installed engine and major gets a group, but only this
+            // channel's cores (and unrecorded ones) are in it.
+            let group = groups.entry((core.info.engine.clone(), m)).or_default();
+            if core_channel(core).is_none_or(|ch| ch == manifest.channel) {
+                group.push(core);
+            }
         }
     }
     let version_of = |c: &InstalledCore| EngineVersion::parse(&c.info.version).expect("read_core validated it");
@@ -131,6 +142,14 @@ pub fn plan_core_updates(manifest: &Manifest, installed: &[InstalledCore], platf
     let mut installs = Vec::new();
     let mut rollbacks = Vec::new();
     for ((engine, m), cores) in groups {
+        if cores.is_empty() {
+            // Only other channels' cores: this channel's release goes in
+            // beside them.
+            if let Some(target) = select_core(manifest, &engine, m, platform, machine) {
+                installs.push(Action::Install(target.clone()));
+            }
+            continue;
+        }
         let has_insecure = cores.iter().any(|c| insecure(c));
         let target = select(manifest, &engine, m, platform, (!has_insecure).then_some(machine));
         let newest = cores.iter().map(|c| version_of(c)).max().expect("group is not empty");
@@ -171,6 +190,40 @@ pub fn plan_core_updates(manifest: &Manifest, installed: &[InstalledCore], platf
     installs
 }
 
+/// `<root>/channels.json`: core directory name to the channel it was
+/// installed from.
+pub const CHANNELS_FILE: &str = "channels.json";
+
+fn read_channels(root: &Path) -> BTreeMap<String, String> {
+    fs::read(root.join(CHANNELS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub(crate) fn record_channel(root: &Path, dir_name: &str, channel: &str) -> io::Result<()> {
+    let mut channels = read_channels(root);
+    if channels.get(dir_name).map(String::as_str) == Some(channel) {
+        return Ok(());
+    }
+    channels.insert(dir_name.to_owned(), channel.to_owned());
+    write_atomic(&root.join(CHANNELS_FILE), &serde_json::to_vec_pretty(&channels).expect("map serializes"))
+}
+
+/// The channel an installed core came from, or `None` if it was installed
+/// by hand.
+pub fn core_channel(core: &InstalledCore) -> Option<String> {
+    let root = core.dir.parent()?;
+    read_channels(root).remove(&InstalledCore::dir_name(&core.info))
+}
+
+/// The channels the installed cores came from, sorted and without
+/// duplicates. The updater fetches each one's manifest, so a core from a
+/// channel the user left is still updated and revoked by that channel.
+pub fn channels_in_use(installed: &[InstalledCore]) -> Vec<String> {
+    let mut out: Vec<String> = installed.iter().filter_map(core_channel).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Adds the manifest's insecure releases to `root`'s revocation list
 /// ([`neutron_manager::REVOKED_FILE`]), which the launcher reads so it never
 /// starts a particle on a revoked core, even offline. Call it with every
@@ -192,17 +245,19 @@ pub fn record_revocations(root: &Path, manifest: &Manifest) -> io::Result<()> {
     write_atomic(&root.join(neutron_manager::REVOKED_FILE), &serde_json::to_vec_pretty(&list).expect("list serializes"))
 }
 
-/// Carries out one [`Action`]: installs into `root`, or removes the rolled
-/// back core after checking that a core of version `to` is installed.
-pub fn apply_action(store: &Store, root: &Path, action: &Action, platform: &str, work_dir: &Path) -> Result<()> {
+/// Carries out one [`Action`] planned from `channel`'s manifest: installs
+/// into `root`, or removes the rolled back core after checking that the
+/// core `<engine>-<to>` is installed. Removal fails while a running particle
+/// holds the core (see [`neutron_manager::InstalledCore::lease`]); run the
+/// plan again later.
+pub fn apply_action(store: &Store, root: &Path, action: &Action, channel: &str, platform: &str, work_dir: &Path) -> Result<()> {
     match action {
-        Action::Install(release) => install_core(store, root, release, platform, work_dir).map(|_| ()),
+        Action::Install(release) => install_core(store, root, release, channel, platform, work_dir).map(|_| ()),
         Action::RollBack { remove, to } => {
-            let to_v = EngineVersion::parse(to);
-            let present = store
-                .list()
-                .iter()
-                .any(|c| c.info.engine == remove.info.engine && EngineVersion::parse(&c.info.version) == to_v);
+            // The exact directory name, so a leftover staging directory such
+            // as `.chromium-156.0.1.1.installing` never counts.
+            let name = format!("{}-{to}", remove.info.engine);
+            let present = store.list().iter().any(|c| InstalledCore::dir_name(&c.info) == name);
             if !present {
                 return Err(Error::Io(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -396,6 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn cores_from_another_channel_do_not_block_updates() {
+        let tmp = tempdir();
+        let root = tmp.join("cores");
+        let beta = InstalledCore { dir: root.join("chromium-156.0.9.1"), ..installed("chromium", "156.0.9.1") };
+        record_channel(&root, "chromium-156.0.9.1", "beta").unwrap();
+        let stable = manifest(vec![core_release("chromium", "156.0.5.1", 100, false)]);
+        // Stable's release is installed although a newer beta core is present.
+        assert_eq!(plan_core_updates(&stable, std::slice::from_ref(&beta), current_platform(), &machine(1)), vec![Action::Install(stable.cores[0].clone())]);
+        assert_eq!(core_channel(&beta).as_deref(), Some("beta"));
+        assert_eq!(channels_in_use(&[beta.clone(), installed("chromium", "156.0.1.1")]), vec!["beta".to_string()]);
+        // Without a record the core counts as this channel's, as before.
+        let unrecorded = installed("chromium", "156.0.9.1");
+        assert!(plan_core_updates(&stable, &[unrecorded], current_platform(), &machine(1)).is_empty());
+    }
+
+    #[test]
     fn revocations_are_recorded_for_the_launcher() {
         let tmp = tempdir();
         let root = tmp.join("cores");
@@ -430,10 +501,10 @@ mod tests {
         };
         let new = store.install_dir(&src("156.0.2.1"), &root).unwrap();
         let action = Action::RollBack { remove: new.clone(), to: "156.0.1.1".into() };
-        assert!(apply_action(&store, &root, &action, current_platform(), &tmp.join("w")).is_err());
+        assert!(apply_action(&store, &root, &action, "stable", current_platform(), &tmp.join("w")).is_err());
         assert_eq!(store.list().len(), 1);
         store.install_dir(&src("156.0.1.1"), &root).unwrap();
-        apply_action(&store, &root, &action, current_platform(), &tmp.join("w")).unwrap();
+        apply_action(&store, &root, &action, "stable", current_platform(), &tmp.join("w")).unwrap();
         let left: Vec<_> = store.list().into_iter().map(|c| c.info.version).collect();
         assert_eq!(left, vec!["156.0.1.1".to_string()]);
     }
