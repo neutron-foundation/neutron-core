@@ -116,7 +116,11 @@ export class FakeLauncher extends EventEmitter {
 			case 'webview.navigate':
 			case 'webview.executeScript':
 			case 'ipc.send':
+			case 'tray.set':
+			case 'tray.remove':
 				return respond({})
+			case 'menu.popup':
+				return respond({}) // dismissed
 			case 'dialog.openFile':
 				return respond({ paths: params.multiple ? this.dialogPaths : this.dialogPaths.slice(0, 1) })
 			case 'app.info':

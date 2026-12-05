@@ -1,7 +1,7 @@
 // A typical Electron main.js, run against the fake launcher. Reports what it
 // sees on stderr as "fixture: ..." lines.
 const electron = require('electron')
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu } = electron
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, nativeImage } = electron
 
 const report = (line) => process.stderr.write(`fixture: ${line}\n`)
 console.log('console.log output must not reach the protocol stream')
@@ -11,9 +11,9 @@ report(`resolved ${require.resolve('electron')}`)
 report(`isReady before ${app.isReady()}`)
 
 try {
-	Menu.buildFromTemplate([])
+	nativeImage.createFromPath('icon.png')
 } catch (e) {
-	report(`Menu threw ${e.message}`)
+	report(`nativeImage threw ${e.message}`)
 }
 try {
 	app.dock

@@ -31,7 +31,7 @@ test('CommonJS main.js: app, BrowserWindow, ipcMain, dialog, shell, clipboard', 
 	})
 
 	await t.test('unsupported APIs throw errors that name them', async () => {
-		assert.match(await l.waitForLine('Menu threw '), /Menu\.buildFromTemplate is not supported by Neutron yet/)
+		assert.match(await l.waitForLine('nativeImage threw '), /nativeImage\.createFromPath is not supported by Neutron yet/)
 		assert.match(await l.waitForLine('app.dock threw '), /app\.dock is not supported by Neutron yet/)
 	})
 
@@ -183,6 +183,82 @@ test('CommonJS main.js: app, BrowserWindow, ipcMain, dialog, shell, clipboard', 
 		assert.match(l.stderr, /console\.log output must not reach the protocol stream/)
 		assert.match(l.stderr, /neither must a direct stdout write/)
 		for (const m of l.received) assert.ok(m.method || 'id' in m, `well-formed message ${JSON.stringify(m)}`)
+	})
+})
+
+test('Menu.popup and Tray map onto menu.popup and tray.set', async (t) => {
+	const l = new FakeLauncher(path.join(fixtures, 'menus'), 'main.js', { info: { capabilities: ['window', 'webview', 'ipc', 'menu'] } })
+	t.after(() => l.kill())
+	const choices = [
+		(menu) => ({ id: menu[0].id }),
+		(menu) => ({ id: menu[2].id, checked: true }),
+		(menu) => ({ id: menu[3].submenu[0].id }),
+		() => ({}),
+	]
+	const popups = []
+	l.answers['menu.popup'] = (params) => {
+		popups.push(params)
+		return choices[popups.length - 1](params.menu)
+	}
+
+	assert.equal(await l.waitForLine('applicationMenu '), 'applicationMenu null')
+	l.ready()
+	await l.waitForRequest('window.create')
+	l.event('webview.loaded', { windowId: 100, url: 'particle://app/index.html' })
+
+	await t.test('Menu.popup sends the menu in wire format and runs the chosen item', async () => {
+		assert.equal(await l.waitForLine('getMenuItemById '), 'getMenuItemById Wrap')
+		assert.equal(await l.waitForLine('popups done '), 'popups done wrap true')
+		assert.equal(popups.length, 4)
+		const { windowId, x, y, menu } = popups[0]
+		assert.deepEqual({ windowId, x, y }, { windowId: 100, x: 10, y: 20 })
+		// Wire ids are private; check the shape around them.
+		const ids = []
+		const strip = (items) => items.map(({ id, submenu, ...rest }) => (id !== undefined && ids.push(id), submenu ? { ...rest, submenu: strip(submenu) } : rest))
+		assert.deepEqual(strip(menu), [
+			{ label: 'Copy', enabled: true },
+			{ type: 'separator' },
+			{ label: 'Wrap', enabled: true, type: 'checkbox', checked: false },
+			// The unsupported role item is left out; the hidden item too.
+			{ label: 'More', enabled: true, submenu: [{ label: 'Deep', enabled: true }] },
+			{ label: 'Off', enabled: false },
+		])
+		assert.equal(new Set(ids).size, 4)
+		assert.ok(!ids.includes('copy') && !ids.includes('wrap'), 'Electron ids are not sent')
+		// The second popup shows the checkbox state the first click left.
+		assert.equal(popups[3].menu[2].checked, true)
+		assert.deepEqual(
+			l.lines().filter((x) => /^(click|wrap|deep|menu-will-show)/.test(x)),
+			['menu-will-show', 'click copy window true accelerator false', 'menu-will-show', 'wrap true', 'menu-will-show', 'deep', 'menu-will-show'],
+		)
+		assert.match(l.stderr, /MenuItem role 'toggleDevTools' is not supported by Neutron yet; the item is left out/)
+	})
+
+	await t.test('unsupported menu and tray uses throw', async () => {
+		assert.match(await l.waitForLine('closePopup '), /Menu\.closePopup is not supported by Neutron yet/)
+		assert.equal(await l.waitForLine('radio '), 'radio no throw')
+		assert.match(await l.waitForLine('outside icon '), /must be a PNG inside the particle directory/)
+		assert.match(await l.waitForLine('nativeImage icon '), /Tray with a nativeImage is not supported by Neutron yet/)
+		assert.match(await l.waitForLine('second tray '), /a second Tray is not supported/)
+		assert.match(await l.waitForLine('unknown member '), /Tray\.setPressedImage is not supported by Neutron yet/)
+	})
+
+	await t.test('Tray sends tray.set and runs menu clicks and click listeners', async () => {
+		await l.waitForLine('tray ready')
+		const { params: last } = await l.waitFor((m) => m.method === 'tray.set' && m.params.menu.length > 0)
+		const sets = l.received.filter((m) => m.method === 'tray.set').map((m) => m.params)
+		assert.deepEqual(sets[0], { icon: 'icons/tray.png', tooltip: '', menu: [] })
+		assert.equal(last.tooltip, 'Chat')
+		assert.deepEqual(last.menu.map(({ label }) => label), ['Open', 'Quit'])
+		l.event('tray.menuClicked', { id: last.menu[0].id })
+		assert.equal(await l.waitForLine('open window '), 'open window undefined')
+		l.event('tray.clicked')
+		assert.equal(await l.waitForLine('destroyed '), 'destroyed true')
+		await l.waitForRequest('tray.remove')
+		// Events after destroy reach nothing.
+		l.event('tray.menuClicked', { id: last.menu[0].id })
+		await new Promise((r) => setTimeout(r, 100))
+		assert.equal(l.lines().filter((x) => x.startsWith('open window')).length, 1)
 	})
 })
 
