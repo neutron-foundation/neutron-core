@@ -604,8 +604,8 @@ let namedKeys: [String: String] = {
 // The accelerator's key equivalent (lowercase) and modifiers, or nil.
 func parseAccelerator(_ text: String) -> (String, NSEvent.ModifierFlags)? {
   var parts = text.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
-  // "Ctrl++" ends in the + key.
-  if text.hasSuffix("++") { parts = Array(parts.dropLast(2)) + ["+"] }
+  // "Ctrl++" and a bare "+" end in the + key.
+  if text == "+" { parts = ["+"] } else if text.hasSuffix("++") { parts = Array(parts.dropLast(2)) + ["+"] }
   guard let keyName = parts.popLast(), !keyName.isEmpty else { return nil }
   var modifiers: NSEvent.ModifierFlags = []
   for m in parts {
@@ -623,9 +623,11 @@ func parseAccelerator(_ text: String) -> (String, NSEvent.ModifierFlags)? {
 }
 
 // Sets an item's key equivalent. With Shift, a letter is given in upper
-// case, as AppKit's own menus do.
+// case, as AppKit's own menus do; one without a one-character upper case,
+// such as ß, stays as it is.
 func setKey(_ item: NSMenuItem, _ key: String, _ modifiers: NSEvent.ModifierFlags) {
-  item.keyEquivalent = modifiers.contains(.shift) ? key.uppercased() : key
+  let upper = key.uppercased()
+  item.keyEquivalent = modifiers.contains(.shift) && upper.count == 1 ? upper : key
   item.keyEquivalentModifierMask = modifiers
 }
 
@@ -762,7 +764,9 @@ final class AppMenu: NSObject, NSMenuItemValidation {
       sender.state = sender.state == .on ? .off : .on
       params["checked"] = sender.state == .on
     }
-    if let key = NSApp.keyWindow, let entry = host.windows.values.first(where: { $0.window === key }) {
+    // A sheet or panel can be the key window; the main window is then the particle's.
+    let focused = [NSApp.keyWindow, NSApp.mainWindow].compactMap { $0 }
+    if let entry = focused.lazy.compactMap({ w in self.host.windows.values.first(where: { $0.window === w }) }).first {
       params["windowId"] = entry.id
     }
     host.channel.event("menu.clicked", params)
