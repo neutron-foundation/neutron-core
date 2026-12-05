@@ -723,6 +723,29 @@ const MENU_ROLES = {
 	viewmenu: () => ['View', [{ role: 'togglefullscreen' }]],
 	windowmenu: () => ['Window', [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }]],
 }
+// Labels for Electron's submenu roles when the item has no label of its own.
+const SUBMENU_ROLE_LABELS = { help: 'Help', window: 'Window', services: 'Services', recentdocuments: 'Open Recent', sharemenu: 'Share' }
+
+// The accelerator grammar of docs/protocol.md. Electron accepts more (spaces
+// around `+`, `Insert`, `numadd`, `AltGr`, ...), and the core rejects the
+// whole application menu over one key it does not know, so the shim tidies
+// what it can and leaves out the rest.
+const ACCEL_MODIFIERS = new Set(['cmd', 'command', 'ctrl', 'control', 'cmdorctrl', 'commandorcontrol', 'alt', 'option', 'shift', 'super', 'meta'])
+const ACCEL_KEYS = new Set(['enter', 'return', 'tab', 'space', 'backspace', 'delete', 'escape', 'esc', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown', 'plus', ...Array.from({ length: 24 }, (_, i) => `f${i + 1}`)])
+function wireAccelerator(value, label) {
+	if (value == null || value === '') return undefined
+	let parts = String(value)
+		.split('+')
+		.map((part) => part.trim())
+	// `Ctrl++` and a bare `+` name the plus key.
+	if (parts.length > 1 && parts.at(-1) === '' && parts.at(-2) === '') parts = [...parts.slice(0, -2), 'Plus']
+	const key = parts.at(-1)
+	const keyOk = ([...key].length === 1 && key.trim() !== '') || ACCEL_KEYS.has(key.toLowerCase())
+	if (keyOk && parts.slice(0, -1).every((m) => ACCEL_MODIFIERS.has(m.toLowerCase()))) return parts.join('+')
+	warn(`MenuItem accelerator '${value}'${label ? ` on '${label}'` : ''} is not supported by Neutron; the item has no accelerator`)
+	return undefined
+}
+
 const MENU_ITEM_OPTIONS = new Set(['label', 'type', 'id', 'enabled', 'checked', 'visible', 'click', 'submenu', 'role', 'accelerator'])
 
 class MenuItem {
@@ -776,7 +799,8 @@ function wireItems(menu, index, appMenu = false) {
 				const wire = { role, enabled: item.enabled }
 				const label = item.label || (named && `${named} ${app.getName()}`)
 				if (label) wire.label = String(label)
-				if (item.accelerator !== undefined) wire.accelerator = String(item.accelerator)
+				const accelerator = wireAccelerator(item.accelerator, label)
+				if (accelerator !== undefined) wire.accelerator = accelerator
 				out.push(wire)
 				continue
 			}
@@ -790,9 +814,13 @@ function wireItems(menu, index, appMenu = false) {
 			}
 		}
 		index.set(item._wireId, item)
-		const label = item.label || POPUP_ROLES[item.role] || ''
+		const submenuRole = item.type === 'submenu' && item.role !== undefined ? String(item.role).toLowerCase() : undefined
+		const label = item.label || POPUP_ROLES[item.role] || (submenuRole && (SUBMENU_ROLE_LABELS[submenuRole] ?? MENU_ROLES[submenuRole]?.()[0])) || ''
 		const base = { label: String(label), enabled: item.enabled !== false }
-		if (appMenu && item.accelerator !== undefined && item.type !== 'submenu') base.accelerator = String(item.accelerator)
+		if (appMenu && item.type !== 'submenu') {
+			const accelerator = wireAccelerator(item.accelerator, label)
+			if (accelerator !== undefined) base.accelerator = accelerator
+		}
 		if (item.type === 'submenu') out.push({ ...base, submenu: wireItems(item.submenu ?? new Menu(), index, appMenu) })
 		else if (item.type === 'checkbox') out.push({ ...base, id: item._wireId, type: 'checkbox', checked: !!item.checked })
 		else out.push({ ...base, id: item._wireId })
@@ -895,8 +923,11 @@ function sendApplicationMenu() {
 		warn('Menu.setApplicationMenu: top-level items that are not submenus are left out by Neutron')
 		return false
 	})
-	appMenuIndex = index
-	api.appMenu.set(menu).catch(report)
+	// Clicks keep reaching the menu on screen until the core takes the new one.
+	api.appMenu
+		.set(menu)
+		.then(() => (appMenuIndex = index))
+		.catch(report)
 }
 
 // A tray icon must be a PNG inside the particle directory, given as a path.

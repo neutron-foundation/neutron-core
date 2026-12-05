@@ -293,6 +293,11 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 				{ label: 'Mute', enabled: true, type: 'checkbox', checked: true },
 				// toggleDevTools is left out; a role with its own label and accelerator keeps them.
 				{ role: 'quit', enabled: true, label: 'Quit Now', accelerator: 'Ctrl+Q' },
+				// Spaces go; `++` is the plus key; keys the core does not know, and null, are left out.
+				{ label: 'Spaced', enabled: true, accelerator: 'Cmd+Shift+S' },
+				{ label: 'Zoom In', enabled: true, accelerator: 'CmdOrCtrl+Plus' },
+				{ label: 'Numpad', enabled: true },
+				{ label: 'None', enabled: true },
 			],
 		},
 		{
@@ -300,8 +305,11 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 			enabled: true,
 			submenu: ['undo', 'redo', null, 'cut', 'copy', 'paste', 'pasteAndMatchStyle', 'delete', 'selectAll'].map((role) => (role ? { role, enabled: true } : { type: 'separator' })),
 		},
+		{ label: 'Help', enabled: true, submenu: [{ label: 'Docs', enabled: true }] },
 	])
-	assert.equal(ids.length, 2)
+	assert.equal(ids.length, 7)
+	assert.match(l.stderr, /MenuItem accelerator 'numadd' on 'Numpad' is not supported by Neutron/)
+	assert.doesNotMatch(l.stderr, /accelerator 'null'/)
 	assert.match(l.stderr, /MenuItem role 'toggleDevTools' is not supported by Neutron yet/)
 	assert.match(l.stderr, /top-level items that are not submenus are left out/)
 
@@ -313,6 +321,17 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 	assert.equal(await l.waitForLine('new window '), 'new window true')
 	l.event('menu.clicked', { id: mute.id, checked: false })
 	assert.equal(await l.waitForLine('mute '), 'mute false')
+
+	// A menu the core refuses leaves the one on screen working.
+	l.answers['menu.setApplicationMenu'] = () => {
+		throw { code: 'bad_params', message: 'refused' }
+	}
+	l.message(100, 'replace')
+	await l.waitFor((m) => m.method === 'menu.setApplicationMenu' && m.params.menu[0].label === 'Other')
+	await new Promise((r) => setTimeout(r, 100))
+	l.event('menu.clicked', { id: newChat.id, windowId: 100 })
+	await new Promise((r) => setTimeout(r, 100))
+	assert.equal(l.lines().filter((x) => x.startsWith('new window')).length, 2)
 })
 
 test('Menu.setApplicationMenu on a core without app-menu warns and sends nothing', async (t) => {

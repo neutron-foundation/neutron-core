@@ -99,7 +99,7 @@ Payloads must be JSON-serializable.
 | Submenu | `label`, `submenu` (array of items), optional `enabled` |
 | Role | `role` (see below), optional `label`, `accelerator`, `enabled`. Application menu only. |
 
-Normal and checkbox items may have an `accelerator`, a key combination such as `CmdOrCtrl+Shift+N`: modifiers joined with `+`, then one key. Modifiers: `Cmd` (`Command`), `Ctrl` (`Control`), `CmdOrCtrl` (`CommandOrControl`; Cmd on macOS, Ctrl elsewhere), `Alt` (`Option`), `Shift`, `Super` (`Meta`; Cmd on macOS). Keys: a single printable character, `F1` to `F24`, `Enter` (`Return`), `Tab`, `Space`, `Backspace`, `Delete`, `Escape` (`Esc`), `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Plus`. Names are case-insensitive. In the application menu a malformed accelerator is `bad_params`, and pressing the combination chooses the item; popup and tray menus ignore accelerators.
+Normal and checkbox items may have an `accelerator`, a key combination such as `CmdOrCtrl+Shift+N`: modifiers joined with `+`, then one key. Modifiers: `Cmd` (`Command`), `Ctrl` (`Control`), `CmdOrCtrl` (`CommandOrControl`; Cmd on macOS, Ctrl elsewhere), `Alt` (`Option`), `Shift`, `Super` (`Meta`; Cmd on macOS). Keys: a single printable character, `F1` to `F24`, `Enter` (`Return`), `Tab`, `Space`, `Backspace`, `Delete`, `Escape` (`Esc`), `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Plus` (also written as a trailing `++`, as in `Ctrl++`, or a bare `+`). Names are case-insensitive. In the application menu a malformed accelerator is `bad_params`, and pressing the combination chooses the item; popup and tray menus ignore accelerators.
 
 ### Application menu
 
