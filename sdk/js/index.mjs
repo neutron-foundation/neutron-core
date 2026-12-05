@@ -235,7 +235,17 @@ export const dialog = {
 }
 
 export const shell = {
-	openExternal: (url) => request('shell.openExternal', { url: String(url) }).then(() => {}),
+	// new URL() percent-encodes spaces, quotes, and non-ASCII characters,
+	// which the launcher refuses in raw form.
+	openExternal: (url) => {
+		let href
+		try {
+			href = new URL(String(url)).href
+		} catch {
+			href = String(url) // the launcher rejects it with 'denied'
+		}
+		return request('shell.openExternal', { url: href }).then(() => {})
+	},
 }
 
 export const clipboard = {
