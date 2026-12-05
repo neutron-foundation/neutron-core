@@ -1,0 +1,7 @@
+{
+  "id": "dev.neutron.test.basic",
+  "name": "Basic",
+  "version": "1.2.3",
+  "engine": { "chromium": "^156" },
+  "backend": { "runtime": "node@>=22", "entry": "main.js" }
+}

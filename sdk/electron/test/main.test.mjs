@@ -1,0 +1,166 @@
+// Runs Electron-style backends against a fake launcher and checks what they
+// send. Run with: node --test sdk/electron/test/
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+import { FakeLauncher } from './launcher.mjs'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const fixtures = path.join(here, 'fixtures')
+const shim = path.resolve(here, '..', 'index.cjs')
+
+// Runs a webview.executeScript script the way a page would, with a fake
+// window.neutron whose send() becomes an ipc.message back to the backend.
+function runInFakePage(launcher, { windowId, script }) {
+	const window = { neutron: { send: (channel, payload) => setImmediate(() => launcher.message(windowId, channel, JSON.parse(JSON.stringify(payload)))) } }
+	window.window = window
+	vm.runInNewContext(script, window)
+	return {}
+}
+
+test('CommonJS main.js: app, BrowserWindow, ipcMain, dialog, shell, clipboard', async (t) => {
+	const l = new FakeLauncher(path.join(fixtures, 'basic'), 'main.js')
+	t.after(() => l.kill())
+	l.answers['webview.executeScript'] = (params) => runInFakePage(l, params)
+
+	await t.test("require('electron') resolves to the shim", async () => {
+		assert.equal(await l.waitForLine('resolved '), `resolved ${shim}`)
+		assert.equal(await l.waitForLine('isReady before '), 'isReady before false')
+	})
+
+	await t.test('unsupported APIs throw errors that name them', async () => {
+		assert.match(await l.waitForLine('Menu threw '), /Menu\.buildFromTemplate is not supported by Neutron yet/)
+		assert.match(await l.waitForLine('app.dock threw '), /app\.dock is not supported by Neutron yet/)
+	})
+
+	await t.test('nothing happens before app.ready, whenReady resolves after it', async () => {
+		await new Promise((r) => setTimeout(r, 200))
+		assert.deepEqual(l.received.filter((m) => m.method), [])
+		assert.ok(!l.lines().some((x) => x.startsWith('whenReady')))
+		l.ready()
+		assert.equal(await l.waitForLine('whenReady '), 'whenReady true name Test version 1.2.3 userData /data/test')
+		assert.equal(await l.waitForLine('ready event'), 'ready event')
+		assert.equal(await l.waitForLine('singleInstanceLock '), 'singleInstanceLock true')
+	})
+
+	await t.test('webPreferences that give pages Node, and preload, throw', async () => {
+		assert.match(await l.waitForLine('nodeIntegration threw '), /webPreferences\.nodeIntegration: true is not allowed in Neutron/)
+		assert.match(await l.waitForLine('contextIsolation threw '), /webPreferences\.contextIsolation: false is not allowed in Neutron/)
+		assert.match(await l.waitForLine('preload threw '), /webPreferences\.preload is not supported by Neutron/)
+		assert.equal(await l.waitForLine('fromId '), 'fromId true all 1')
+	})
+
+	let windowId
+	await t.test("loadFile('index.html') creates a window at particle://app/index.html", async () => {
+		const create = await l.waitForRequest('window.create')
+		assert.deepEqual(create.params, { url: 'particle://app/index.html', show: true, width: 900, height: 640, title: 'Chat' })
+		assert.equal(l.received.filter((m) => m.method === 'window.create').length, 1, 'the rejected windows created nothing')
+		windowId = 100
+		await new Promise((r) => setTimeout(r, 100))
+		assert.ok(!l.lines().includes('loadFile resolved'), 'loadFile waits for the page to load')
+		l.event('webview.loaded', { windowId, url: 'particle://app/index.html' })
+		assert.equal(await l.waitForLine('did-finish-load '), 'did-finish-load particle://app/index.html')
+		await l.waitForLine('loadFile resolved')
+		const send = await l.waitForRequest('ipc.send')
+		assert.deepEqual(send.params, { windowId, channel: 'hello', payload: ['a', 2] })
+	})
+
+	await t.test('ipcMain.handle unpacks multiple arguments', async () => {
+		assert.deepEqual(await l.invoke(windowId, 'add', [2, 3]), { id: 1, result: { value: 5 } })
+		assert.equal(await l.waitForLine('add sender '), 'add sender 1 origin particle://app')
+		assert.deepEqual((await l.invoke(windowId, 'none', null)).result, { value: 0 })
+		assert.deepEqual((await l.invoke(windowId, 'none', [1, 2, 3])).result, { value: 3 })
+		// A page calling neutron.invoke directly sends one non-array argument.
+		assert.deepEqual((await l.invoke(windowId, 'none', { a: 1 })).result, { value: 1 })
+	})
+
+	await t.test('a throwing handler gives an error response; removed handlers give no_handler', async () => {
+		const boom = await l.invoke(windowId, 'boom', [])
+		assert.equal(boom.result, undefined)
+		assert.equal(boom.error.message, 'kaboom')
+		assert.equal((await l.invoke(windowId, 'temporary', [])).error.code, 'no_handler')
+		assert.equal((await l.invoke(windowId, 'never-registered', [])).error.code, 'no_handler')
+	})
+
+	await t.test('ipcMain.on with event.reply sends ipc.send to the sending window', async () => {
+		l.message(windowId, 'ping', ['x', { y: 1 }])
+		const pong = await l.waitFor((m) => m.method === 'ipc.send' && m.params.channel === 'pong')
+		assert.deepEqual(pong.params, { windowId, channel: 'pong', payload: ['x', { y: 1 }] })
+		l.message(windowId, 'broadcast', ['hi'])
+		const news = await l.waitFor((m) => m.method === 'ipc.send' && m.params.channel === 'news')
+		assert.deepEqual(news.params, { windowId, channel: 'news', payload: ['hi', 1] })
+	})
+
+	await t.test('ipcMain.once runs once, removeListener stops a listener', async () => {
+		l.message(windowId, 'once', [1])
+		l.message(windowId, 'once', [2])
+		l.message(windowId, 'removed', [])
+		await l.waitForLine('once 1')
+		await new Promise((r) => setTimeout(r, 200))
+		assert.deepEqual(l.lines().filter((x) => x.startsWith('once') || x.startsWith('removed')), ['once 1'])
+	})
+
+	await t.test('clipboard, dialog.showOpenDialog, shell.openExternal', async () => {
+		assert.deepEqual((await l.invoke(windowId, 'clipboard', ['copied'])).result, { value: 'copied' })
+		assert.equal(l.clipboard, 'copied')
+		assert.deepEqual((await l.invoke(windowId, 'open', [])).result, { value: { canceled: false, filePaths: ['/home/u/a.txt', '/home/u/b.txt'] } })
+		const dialog = await l.waitForRequest('dialog.openFile')
+		assert.deepEqual(dialog.params, { windowId, multiple: true, directory: false, title: 'Pick' })
+		l.dialogPaths = []
+		assert.deepEqual((await l.invoke(windowId, 'open', [])).result, { value: { canceled: true, filePaths: [] } })
+		assert.deepEqual((await l.invoke(windowId, 'external', ['https://example.com'])).result, { value: null })
+		const denied = await l.invoke(windowId, 'external', ['file:///etc/passwd'])
+		assert.match(denied.error.message, /not allowed/)
+	})
+
+	await t.test('webContents.executeJavaScript returns the value computed in the page', async () => {
+		assert.deepEqual((await l.invoke(windowId, 'exec', ['[1 + 1, "two"]'])).result, { value: [2, 'two'] })
+		assert.deepEqual((await l.invoke(windowId, 'exec', ['Promise.resolve({ ok: true })'])).result, { value: { ok: true } })
+		assert.equal((await l.invoke(windowId, 'exec', ['throw new Error("in page")'])).error.message, 'in page')
+	})
+
+	await t.test('setTitle, getTitle, focus', async () => {
+		assert.deepEqual((await l.invoke(windowId, 'title', ['Chat (3)'])).result, { value: 'Chat (3)' })
+		assert.deepEqual((await l.waitForRequest('window.setTitle')).params, { windowId, title: 'Chat (3)' })
+		await l.invoke(windowId, 'focus', [])
+		assert.deepEqual((await l.waitForRequest('window.focus')).params, { windowId })
+	})
+
+	await t.test("window.closed emits 'closed' and 'window-all-closed'; a listener means no quit", async () => {
+		l.event('window.closed', { windowId })
+		await l.waitForLine('closed 1')
+		await l.waitForLine('window-all-closed')
+		await new Promise((r) => setTimeout(r, 200))
+		assert.equal(l.quitRequested, false)
+		assert.ok(!l.lines().includes('before-quit'))
+		assert.equal(l.child.exitCode, null, 'the backend keeps running')
+	})
+
+	await t.test('console.log and stdout writes do not corrupt the protocol stream', async () => {
+		assert.deepEqual(l.garbage, [])
+		assert.match(l.stderr, /console\.log output must not reach the protocol stream/)
+		assert.match(l.stderr, /neither must a direct stdout write/)
+		for (const m of l.received) assert.ok(m.method || 'id' in m, `well-formed message ${JSON.stringify(m)}`)
+	})
+})
+
+test("ES module main: import from 'electron', loadFile with query and hash, default quit", async (t) => {
+	const l = new FakeLauncher(path.join(fixtures, 'esm'), 'main.mjs')
+	t.after(() => l.kill())
+	l.ready()
+	const create = await l.waitForRequest('window.create')
+	// Absolute path inside the manifest's "content": "web" directory.
+	assert.deepEqual(create.params, { url: 'particle://app/deep/page.html?a=1+2#top', show: false })
+	l.event('webview.loaded', { windowId: 100, url: create.params.url })
+	await l.waitForLine('loaded')
+	l.event('window.closed', { windowId: 100 })
+	await l.waitForLine('closed')
+	await l.waitForLine('before-quit')
+	await l.waitForRequest('app.quit')
+	const { code } = await l.exited
+	assert.equal(code, 0)
+	assert.ok(l.lines().includes('quit'), "app 'quit' fired when the launcher ended stdin")
+	assert.deepEqual(l.garbage, [])
+})
