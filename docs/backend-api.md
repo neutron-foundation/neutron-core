@@ -10,7 +10,7 @@ The launcher resolves the runtime like an engine (`node@^24` means engine `node`
 
 ## Backend to launcher
 
-Requests the launcher forwards to the core host, renumbering IDs: `window.create`, `window.close`, `window.setTitle`, `window.focus`, `webview.navigate`, `webview.executeScript`, `ipc.send`, `dialog.openFile`. Results and errors come back unchanged.
+Requests the launcher forwards to the core host, renumbering IDs: `window.create`, `window.close`, `window.setTitle`, `window.focus`, `webview.navigate`, `webview.executeScript`, `ipc.send`, `dialog.openFile`, `menu.popup`. Results and errors come back unchanged.
 
 Requests the launcher answers itself:
 
@@ -27,14 +27,7 @@ Requests the launcher answers itself:
 
 Any other method gets `unknown_method`.
 
-A tray `menu` is an array of items, nested at most 4 deep and at most 256 items in all:
-
-| Item | Fields |
-| --- | --- |
-| Normal | `id`, `label`, optional `enabled` (true) |
-| Checkbox | `type: "checkbox"`, `id`, `label`, optional `enabled`, `checked` (false). Clicking it flips `checked`. |
-| Separator | `type: "separator"` |
-| Submenu | `label`, `submenu` (array of items), optional `enabled` |
+A tray `menu` uses the item format in `docs/protocol.md` ("Menus"); clicking a checkbox flips its `checked`.
 
 The tray belongs to the OS, not the engine, so the launcher owns it and it works with every core. On Linux it is a StatusNotifierItem on the session D-Bus, which KDE, most other desktops, and GNOME with the AppIndicator extension show; `tray.set` fails with `unsupported` when no StatusNotifierWatcher is running. macOS and Windows return `unsupported` for now. The icon disappears when the particle exits.
 
@@ -66,6 +59,7 @@ await win.setTitle('Chat (3)')
 await win.navigate(url); await win.focus(); await win.close()
 await win.executeScript('document.title')
 await win.send('push', { n: 1 })          // to the page's neutron.on('push')
+await win.popupMenu([{ id: 'copy', label: 'Copy' }], { x, y })   // { id } or null; core capability 'menu'
 win.on('loaded', ({ url }) => {}); win.on('closed', () => {})
 windows.all()                             // open windows
 

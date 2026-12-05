@@ -12,13 +12,18 @@
 #include "channel.h"
 #include "include/cef_browser.h"
 #include "include/cef_command_line.h"
+#include "include/cef_menu_model.h"
+#include "include/cef_menu_model_delegate.h"
+#include "include/cef_task.h"
 #include "include/cef_parser.h"
 #include "include/cef_scheme.h"
 #include "include/cef_stream.h"
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_browser_view_delegate.h"
 #include "include/views/cef_window.h"
+#include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
+#include "include/base/cef_callback.h"
 #include "include/wrapper/cef_stream_resource_handler.h"
 
 namespace neutron {
@@ -456,6 +461,126 @@ class WindowDelegate : public CefWindowDelegate {
   IMPLEMENT_REFCOUNTING(WindowDelegate);
 };
 
+// ---------------------------------------------------------------------------
+// menu.popup: one popup menu at a time. The request is answered when the
+// menu closes, with the chosen item's id or nothing.
+
+struct MenuCommand {
+  std::string id;
+  bool checkbox = false;
+  bool checked = false;
+};
+
+class PopupMenu : public CefMenuModelDelegate {
+ public:
+  explicit PopupMenu(int request_id) : request_id_(request_id) {}
+
+  // Fills |model| from a menu array; false with |error| set on bad input.
+  bool Build(CefRefPtr<CefMenuModel> model, CefRefPtr<CefListValue> items, int depth,
+             std::string& error) {
+    if (depth > 4) {
+      error = "menus nest at most 4 deep";
+      return false;
+    }
+    for (size_t i = 0; i < items->GetSize(); ++i) {
+      if (++count_ > 256) {
+        error = "a menu has at most 256 items";
+        return false;
+      }
+      Dict item = items->GetType(i) == VTYPE_DICTIONARY ? items->GetDictionary(i) : nullptr;
+      if (!item) {
+        error = "menu items must be objects";
+        return false;
+      }
+      std::string type = item->GetType("type") == VTYPE_STRING ? item->GetString("type").ToString() : "normal";
+      if (type == "separator") {
+        model->AddSeparator();
+        continue;
+      }
+      if (item->GetType("label") != VTYPE_STRING) {
+        error = "menu item without a label";
+        return false;
+      }
+      std::string label = item->GetString("label").ToString();
+      bool enabled = item->GetType("enabled") != VTYPE_BOOL || item->GetBool("enabled");
+      int command = MENU_ID_USER_FIRST + static_cast<int>(commands_.size());
+      if (item->HasKey("submenu")) {
+        if (item->GetType("submenu") != VTYPE_LIST) {
+          error = "submenu must be an array";
+          return false;
+        }
+        commands_.push_back({});
+        CefRefPtr<CefMenuModel> sub = model->AddSubMenu(command, label);
+        model->SetEnabled(command, enabled);
+        if (!Build(sub, item->GetList("submenu"), depth + 1, error))
+          return false;
+        continue;
+      }
+      if (item->GetType("id") != VTYPE_STRING || item->GetString("id").empty()) {
+        error = "menu item \"" + label + "\" needs an id";
+        return false;
+      }
+      MenuCommand c{item->GetString("id").ToString()};
+      if (type == "checkbox") {
+        c.checkbox = true;
+        c.checked = item->GetType("checked") == VTYPE_BOOL && item->GetBool("checked");
+        model->AddCheckItem(command, label);
+        model->SetChecked(command, c.checked);
+      } else if (type == "normal") {
+        model->AddItem(command, label);
+      } else {
+        error = "unknown menu item type \"" + type + "\"";
+        return false;
+      }
+      model->SetEnabled(command, enabled);
+      commands_.push_back(c);
+    }
+    return true;
+  }
+
+  void ExecuteCommand(CefRefPtr<CefMenuModel>, int command, cef_event_flags_t) override {
+    size_t i = command - MENU_ID_USER_FIRST;
+    if (i >= commands_.size() || commands_[i].id.empty())
+      return;
+    Dict result = NewDict();
+    result->SetString("id", commands_[i].id);
+    if (commands_[i].checkbox)
+      result->SetBool("checked", !commands_[i].checked);
+    Finish(result);
+  }
+
+  void MenuClosed(CefRefPtr<CefMenuModel>) override {
+    // ExecuteCommand may arrive just after MenuClosed; answer "dismissed"
+    // only if it has not come by then.
+    CefRefPtr<PopupMenu> self = this;
+    CefPostDelayedTask(TID_UI, CefCreateClosureTask(base::BindOnce([](CefRefPtr<PopupMenu> m) { m->Finish(NewDict()); }, self)), 100);
+  }
+
+  // Answers the request once.
+  void Finish(Dict result) {
+    if (done_)
+      return;
+    done_ = true;
+    Channel::Get()->Respond(request_id_, result);
+    ReleaseGlobal();
+  }
+
+ private:
+  int request_id_;
+  bool done_ = false;
+  int count_ = 0;
+  std::vector<MenuCommand> commands_;  // index = command - MENU_ID_USER_FIRST
+  void ReleaseGlobal();
+  IMPLEMENT_REFCOUNTING(PopupMenu);
+};
+
+CefRefPtr<PopupMenu> g_popup;
+
+void PopupMenu::ReleaseGlobal() {
+  if (g_popup.get() == this)
+    g_popup = nullptr;
+}
+
 class FileDialogCallback : public CefRunFileDialogCallback {
  public:
   explicit FileDialogCallback(int id) : id_(id) {}
@@ -578,6 +703,35 @@ void HandleRequest(int id, const std::string& method, Dict p) {
                                              : FILE_DIALOG_OPEN;
     browser->GetHost()->RunFileDialog(mode, p->GetString("title"), CefString(), {},
                                       new FileDialogCallback(id));
+  } else if (method == "menu.popup") {
+    if (!need_browser(browser))
+      return;
+    WindowEntry& entry = g_windows[p->GetInt("windowId")];
+    if (!entry.window) {
+      ch->Fail(id, "no_window", "the window is not shown yet");
+      return;
+    }
+    if (p->GetType("menu") != VTYPE_LIST) {
+      ch->Fail(id, "bad_params", "menu must be an array");
+      return;
+    }
+    CefRefPtr<PopupMenu> popup = new PopupMenu(id);
+    CefRefPtr<CefMenuModel> model = CefMenuModel::CreateMenuModel(popup);
+    std::string error;
+    if (!popup->Build(model, p->GetList("menu"), 1, error)) {
+      ch->Fail(id, "bad_params", error);
+      return;
+    }
+    // x and y are in the window's content, in CSS pixels; default top left.
+    CefPoint point(int_or("x", 0), int_or("y", 0));
+    entry.view->ConvertPointToScreen(point);
+    // A newer popup replaces one still open.
+    if (g_popup) {
+      g_popup->Finish(NewDict());
+      entry.window->CancelMenu();
+    }
+    g_popup = popup;
+    entry.window->ShowMenu(model, point, CEF_MENU_ANCHOR_TOPLEFT);
   } else if (method == "test.evaluate" && g_test_hooks) {
     if (!need_browser(browser))
       return;
@@ -708,7 +862,7 @@ void App::OnContextInitialized() {
   Channel::Get()->Start(HandleRequest, [] { Quit(); });
 
   CefRefPtr<CefListValue> caps = CefListValue::Create();
-  const char* names[] = {"window", "webview", "ipc", "dialog", "devtools"};
+  const char* names[] = {"window", "webview", "ipc", "dialog", "menu", "devtools"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
     caps->SetString(i, names[i]);
   if (g_test_hooks)

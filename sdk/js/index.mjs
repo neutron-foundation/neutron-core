@@ -173,6 +173,13 @@ export class Window extends EventEmitter {
 	focus() {
 		return request('window.focus', { windowId: this.id }).then(() => {})
 	}
+	// Shows a native popup menu at (x, y) in the window's content and
+	// resolves when it closes: { id } of the chosen item (with checked for
+	// checkboxes), or null when it was dismissed. Needs the core's 'menu'
+	// capability; items are as for tray.set.
+	popupMenu(menu, { x = 0, y = 0 } = {}) {
+		return request('menu.popup', { windowId: this.id, menu, x: Math.round(x), y: Math.round(y) }).then((r) => (r.id === undefined ? null : r))
+	}
 	navigate(url) {
 		return request('webview.navigate', { windowId: this.id, url: String(url) }).then(() => {})
 	}
