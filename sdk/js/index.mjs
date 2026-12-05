@@ -196,5 +196,9 @@ export const clipboard = {
 	writeText: (text) => request('clipboard.writeText', { text: String(text) }).then(() => {}),
 }
 
+export const notification = {
+	show: ({ title, body = '' }) => request('notification.show', { title: String(title), body: String(body) }).then(() => {}),
+}
+
 export { NeutronError }
-export default { app, windows, ipc, dialog, shell, clipboard, Window, NeutronError }
+export default { app, windows, ipc, dialog, shell, clipboard, notification, Window, NeutronError }

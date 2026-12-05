@@ -160,6 +160,7 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
     }
     let mut relay = Relay { particle, info: json!({}), host_ids: HashMap::new(), backend_ids: HashMap::new(), next_host_id: 1, next_backend_id: 1, windows: 0, started: false };
     let mut host_open = true;
+    let mut backend_failed = None;
     let mut deadline: Option<Instant> = None;
 
     loop {
@@ -183,6 +184,14 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
                 }
             }
             Input::BackendClosed => {
+                if let Some(b) = backend.as_mut() {
+                    // stdout closes as the process exits; collect its status.
+                    let status = b.child.wait().ok();
+                    if let Some(code) = status.and_then(|s| if s.success() { None } else { Some(s.code().unwrap_or(1)) }) {
+                        eprintln!("neutron: the backend of {} exited with status {code}", particle.id);
+                        backend_failed = Some(code);
+                    }
+                }
                 if host_open {
                     let id = relay.own_host_id();
                     host.send(&Message::Request { id, method: "app.quit".into(), params: json!({}) });
@@ -203,7 +212,7 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
     }
     host.close_stdin();
     let status = host.child.wait().map_err(|e| e.to_string())?;
-    Ok(status.code().unwrap_or(1))
+    Ok(backend_failed.unwrap_or(status.code().unwrap_or(1)))
 }
 
 struct Relay<'a> {
@@ -332,6 +341,7 @@ impl Relay<'_> {
                         let text = params["text"].as_str().unwrap_or_default().to_owned();
                         clipboard(move |c| c.set_text(text)).map(|_| json!({}))
                     }
+                    "notification.show" => notify(&self.particle.name, &params),
                     _ => Err(protocol::error("unknown_method", method.clone())),
                 };
                 backend.send(&Message::Response { id, outcome });
@@ -370,6 +380,20 @@ fn open_external(url: &str) -> Result<Value, Value> {
         }
         Err(e) => Err(protocol::error("internal", e.to_string())),
     }
+}
+
+fn notify(app_name: &str, params: &Value) -> Result<Value, Value> {
+    let title = params["title"].as_str().unwrap_or_default();
+    if title.is_empty() {
+        return Err(protocol::error("bad_params", "title is required"));
+    }
+    notify_rust::Notification::new()
+        .appname(app_name)
+        .summary(title)
+        .body(params["body"].as_str().unwrap_or_default())
+        .show()
+        .map(|_| json!({}))
+        .map_err(|e| protocol::error("unsupported", e.to_string()))
 }
 
 fn clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Result<T, Value> {

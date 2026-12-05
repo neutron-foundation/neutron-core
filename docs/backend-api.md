@@ -21,6 +21,7 @@ Requests the launcher answers itself:
 | `shell.openExternal` | `url` | `{}`; only `https:`, `http:`, and `mailto:` URLs, otherwise error `denied` |
 | `clipboard.readText` | none | `text` |
 | `clipboard.writeText` | `text` | `{}` |
+| `notification.show` | `title`, optional `body` | `{}`; shown under the particle's name. Error `unsupported` when the OS has no notification service. |
 
 Any other method gets `unknown_method`.
 
@@ -41,7 +42,7 @@ When the backend exits, the launcher quits the host. When the host exits, the la
 `sdk/js` is the JavaScript client the Node runtime core preloads. It is plain ES modules with no dependencies.
 
 ```js
-import { app, windows, ipc, dialog, shell, clipboard } from '@neutron/api'
+import { app, windows, ipc, dialog, shell, clipboard, notification } from '@neutron/api'
 
 const info = await app.ready()            // resolves with app.ready's params
 const win = await windows.create({ url: 'particle://app/', title: 'Chat', width: 900, height: 640 })
@@ -59,6 +60,7 @@ ipc.on('note', (payload, { windowId, origin }) => {})
 await dialog.openFile(win, { title, multiple, directory })   // string[]
 await shell.openExternal('https://example.com')
 await clipboard.readText(); await clipboard.writeText('hi')
+await notification.show({ title: 'New message', body: 'From Ada' })
 
 app.on('window-all-closed', () => {})     // default without listeners: app.quit()
 app.quit()
