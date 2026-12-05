@@ -1,12 +1,32 @@
-// @neutron/api: the backend SDK. Talks to the Neutron launcher over this
-// process's stdin and stdout with the framing from docs/protocol.md. See
-// docs/backend-api.md.
+// @neutron/api: the backend SDK. Talks to the Neutron launcher with the
+// framing from docs/protocol.md. See docs/backend-api.md.
 import { EventEmitter } from 'node:events'
+import net from 'node:net'
 
-const out = process.stdout
-const writeFrame = out.write.bind(out)
-// Anything else the backend prints must not reach the protocol channel.
-out.write = process.stderr.write.bind(process.stderr)
+const MAX_FRAME = 16 * 1024 * 1024
+const SINGLETON = Symbol.for('neutron.api.channel')
+if (globalThis[SINGLETON]) throw new Error('@neutron/api is loaded twice; a bundler probably inlined a second copy. Mark it external.')
+globalThis[SINGLETON] = true
+
+// On Linux and macOS the launcher gives the backend its own pipes on fds 3
+// and 4, with stdin on the null device and stdout on stderr, so nothing the
+// backend or its children print can reach the protocol. On Windows the
+// protocol is on stdin and stdout, and only process.stdout is guarded.
+const fds = process.env.NEUTRON_BACKEND_FDS
+let input, writeFrame
+if (fds === '3,4') {
+	input = new net.Socket({ fd: 3, readable: true, writable: false })
+	const output = new net.Socket({ fd: 4, readable: false, writable: true })
+	writeFrame = (buf) => output.write(buf)
+} else {
+	input = process.stdin
+	const out = process.stdout
+	writeFrame = out.write.bind(out)
+	out.write = process.stderr.write.bind(process.stderr)
+}
+// Child processes (fork, spawn) must not start a second SDK on these pipes.
+delete process.env.NEUTRON_BACKEND_FDS
+process.execArgv = process.execArgv.filter((a, i, all) => !/register\.mjs/.test(a) && !(a === '--import' && /register\.mjs/.test(all[i + 1] ?? '')))
 
 let nextId = 1
 const pending = new Map()
@@ -18,7 +38,10 @@ let readyInfo = null
 const readyWaiters = []
 
 function send(message) {
-	const body = Buffer.from(JSON.stringify(message))
+	// Lone surrogates (a string cut mid-emoji) are valid JavaScript but not
+	// valid JSON for the launcher; replace them instead of breaking the channel.
+	const body = Buffer.from(JSON.stringify(message, (_, v) => (typeof v === 'string' ? v.toWellFormed() : v)))
+	if (body.length > MAX_FRAME) throw new NeutronError({ code: 'bad_params', message: `message of ${body.length} bytes is over the 16 MiB frame limit` })
 	const header = Buffer.alloc(4)
 	header.writeUInt32LE(body.length)
 	writeFrame(Buffer.concat([header, body]))
@@ -72,7 +95,7 @@ function onEvent({ event, params }) {
 		case 'window.closed': {
 			const win = openWindows.get(params.windowId)
 			openWindows.delete(params.windowId)
-			win?.emit('closed')
+			if (win) guarded(() => win.emit('closed'))
 			if (openWindows.size === 0) {
 				if (emitter.listenerCount('window-all-closed') > 0) emitter.emit('window-all-closed')
 				else app.quit()
@@ -82,26 +105,50 @@ function onEvent({ event, params }) {
 	}
 }
 
+// A listener that throws must not stop the reader; report it the way Node
+// reports any uncaught exception, after this frame is done.
+function guarded(f) {
+	try {
+		f()
+	} catch (e) {
+		setImmediate(() => {
+			throw e
+		})
+	}
+}
+
 let buffer = Buffer.alloc(0)
-process.stdin.on('data', (chunk) => {
-	buffer = Buffer.concat([buffer, chunk])
+let draining = false
+function drain() {
+	draining = false
 	while (buffer.length >= 4) {
 		const n = buffer.readUInt32LE(0)
 		if (buffer.length < 4 + n) break
 		const message = JSON.parse(buffer.subarray(4, 4 + n).toString())
 		buffer = buffer.subarray(4 + n)
-		if (message.method) onRequest(message)
-		else if (message.event) onEvent(message)
+		if (message.method) guarded(() => onRequest(message))
+		else if (message.event) guarded(() => onEvent(message))
 		else if (pending.has(message.id)) {
 			const { resolve, reject } = pending.get(message.id)
 			pending.delete(message.id)
 			if (message.error) reject(new NeutronError(message.error))
 			else resolve(message.result ?? {})
+			// Let the promise continuations run (they register windows and
+			// listeners) before dispatching events that may be for them.
+			if (buffer.length) {
+				draining = true
+				setImmediate(drain)
+			}
+			return
 		}
 	}
+}
+input.on('data', (chunk) => {
+	buffer = Buffer.concat([buffer, chunk])
+	if (!draining) drain()
 })
-// The launcher closes stdin when the app is quitting.
-process.stdin.on('end', () => {
+// The launcher closes the channel when the app is quitting.
+input.on('end', () => {
 	emitter.emit('quit')
 	process.exit(0)
 })

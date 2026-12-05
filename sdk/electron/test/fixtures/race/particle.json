@@ -1,0 +1,1 @@
+{ "id": "dev.neutron.race", "name": "Race", "version": "1.0.0", "engine": { "chromium": "*" } }

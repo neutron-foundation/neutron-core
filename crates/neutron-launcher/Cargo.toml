@@ -13,3 +13,6 @@ neutron-manager.workspace = true
 semver.workspace = true
 arboard = { version = "3", default-features = false }
 notify-rust = "4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

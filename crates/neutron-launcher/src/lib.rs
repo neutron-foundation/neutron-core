@@ -10,9 +10,9 @@ use neutron_protocol::{self as protocol, Message};
 use particle::Particle;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::BufWriter;
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -50,24 +50,71 @@ const FORWARDED: &[&str] = &[
     "dialog.openFile",
 ];
 
-/// One side of a framed channel: a child process's stdin plus a reader
-/// thread feeding its stdout into the launcher's queue.
+/// One side of a framed channel: a writer to the child plus a reader thread
+/// feeding what it sends into the launcher's queue.
 struct Peer {
     child: Child,
-    stdin: Option<BufWriter<ChildStdin>>,
+    stdin: Option<Box<dyn Write + Send>>,
+}
+
+/// A started child with its protocol writer and reader.
+type Spawned = (Child, Box<dyn Write + Send>, Box<dyn Read + Send>);
+
+/// How the protocol reaches a child.
+#[derive(Clone, Copy, PartialEq)]
+enum Pipes {
+    /// On stdin and stdout (core hosts move it off them themselves).
+    Stdio,
+    /// On fds 3 and 4, with stdin on the null device and stdout on stderr,
+    /// so nothing the backend or its children print reaches the protocol.
+    /// Unix only; elsewhere this falls back to `Stdio`.
+    Dedicated,
+}
+
+#[cfg(unix)]
+fn spawn_dedicated(cmd: &mut Command) -> std::io::Result<Spawned> {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::process::CommandExt;
+    let (child_in, parent_out) = std::io::pipe()?;
+    let (parent_in, child_out) = std::io::pipe()?;
+    let (r, w) = (child_in.as_raw_fd(), child_out.as_raw_fd());
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            // Copy both ends above 9 first so placing them on 3 and 4 cannot
+            // overwrite one with the other; the copies are not close-on-exec.
+            let a = libc::fcntl(r, libc::F_DUPFD, 10);
+            let b = libc::fcntl(w, libc::F_DUPFD, 10);
+            if a < 0 || b < 0 || libc::dup2(a, 3) < 0 || libc::dup2(b, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(a);
+            libc::close(b);
+            Ok(())
+        });
+    }
+    let stderr = std::io::stderr().as_fd().try_clone_to_owned()?;
+    cmd.env("NEUTRON_BACKEND_FDS", "3,4").stdin(Stdio::null()).stdout(Stdio::from(stderr)).stderr(Stdio::inherit());
+    let child = cmd.spawn()?;
+    // Drop the child's ends here, or end of file never arrives.
+    drop((child_in, child_out));
+    Ok((child, Box::new(BufWriter::new(parent_out)), Box::new(parent_in)))
 }
 
 impl Peer {
-    fn spawn(mut cmd: Command, tx: Sender<Input>, wrap: fn(Message) -> Input, closed: fn() -> Input) -> Result<Peer, String> {
+    fn spawn(mut cmd: Command, pipes: Pipes, tx: Sender<Input>, wrap: fn(Message) -> Input, closed: fn() -> Input) -> Result<Peer, String> {
         let program = format!("{:?}", cmd.get_program());
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("cannot start {program}: {e}"))?;
-        let stdin = child.stdin.take().map(BufWriter::new);
-        let mut stdout = child.stdout.take().expect("piped stdout");
+        let spawned: std::io::Result<Spawned> = match pipes {
+            #[cfg(unix)]
+            Pipes::Dedicated => spawn_dedicated(&mut cmd),
+            _ => cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map(|mut child| {
+                let w: Box<dyn Write + Send> = Box::new(BufWriter::new(child.stdin.take().expect("piped stdin")));
+                let r: Box<dyn Read + Send> = Box::new(child.stdout.take().expect("piped stdout"));
+                (child, w, r)
+            }),
+        };
+        let (child, stdin, mut stdout) = spawned.map_err(|e| format!("cannot start {program}: {e}"))?;
+        let stdin = Some(stdin);
         thread::spawn(move || {
             loop {
                 match protocol::read(&mut stdout) {
@@ -151,16 +198,31 @@ fn backend_command(particle: &Particle, runtime: &InstalledCore) -> Command {
     // The Node runtime core ships the SDK, which maps '@neutron/api' and
     // 'electron' for the backend.
     let register = runtime.dir.join("sdk").join("js").join("register.mjs");
-    if runtime.info.engine == "node" && register.exists() {
-        cmd.arg("--import").arg(url_of(&register));
+    if runtime.info.engine == "node" {
+        if register.exists() {
+            cmd.arg("--import").arg(url_of(&register));
+        }
+        // Like Electron's main process: an unhandled rejection is reported,
+        // not fatal, so a page cannot crash the app with a bad argument.
+        cmd.arg("--unhandled-rejections=warn-with-error-code");
     }
+    // Known before the core starts, so the Electron shim can answer
+    // app.getName(), getVersion(), and getPath('userData') synchronously.
+    cmd.env("NEUTRON_APP_ID", &particle.id)
+        .env("NEUTRON_APP_NAME", &particle.name)
+        .env("NEUTRON_APP_VERSION", &particle.version)
+        .env("NEUTRON_APP_DATA_DIR", data_dir_of(particle));
     cmd.arg(&backend.entry).current_dir(&particle.dir);
     cmd
 }
 
 fn url_of(path: &std::path::Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
-    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+    let encoded: String = s
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    if encoded.starts_with('/') { format!("file://{encoded}") } else { format!("file:///{encoded}") }
 }
 
 pub fn data_dir_of(particle: &Particle) -> PathBuf {
@@ -170,13 +232,23 @@ pub fn data_dir_of(particle: &Particle) -> PathBuf {
 /// Runs a particle until it quits. Returns the process exit code.
 pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
     let (tx, inputs) = mpsc::channel();
-    let mut host = Peer::spawn(host_command(particle, core, options)?, tx.clone(), Input::Host, || Input::HostClosed)?;
+    let mut host = Peer::spawn(host_command(particle, core, options)?, Pipes::Stdio, tx.clone(), Input::Host, || Input::HostClosed)?;
     let mut backend = None;
     if let Some(runtime) = runtime {
-        std::fs::create_dir_all(data_dir_of(particle)).map_err(|e| e.to_string())?;
-        backend = Some(Peer::spawn(backend_command(particle, runtime), tx, Input::Backend, || Input::BackendClosed)?);
+        let spawned = std::fs::create_dir_all(data_dir_of(particle))
+            .map_err(|e| e.to_string())
+            .and_then(|_| Peer::spawn(backend_command(particle, runtime), Pipes::Dedicated, tx, Input::Backend, || Input::BackendClosed));
+        match spawned {
+            Ok(b) => backend = Some(b),
+            Err(e) => {
+                host.close_stdin();
+                let _ = wait_or_kill(&mut host.child, HOST_EXIT_GRACE);
+                return Err(e);
+            }
+        }
     }
-    let mut relay = Relay { particle, info: json!({}), host_ids: HashMap::new(), backend_ids: HashMap::new(), next_host_id: 1, next_backend_id: 1, windows: 0, started: false };
+    let info = json!({ "id": particle.id, "name": particle.name, "version": particle.version, "dataDir": data_dir_of(particle) });
+    let mut relay = Relay { particle, info, host_ids: HashMap::new(), backend_ids: HashMap::new(), next_host_id: 1, next_backend_id: 1, windows: 0, started: false };
     let mut host_open = true;
     let mut backend_failed = None;
     let mut deadline: Option<Instant> = None;
@@ -187,9 +259,20 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
                 Ok(i) => i,
                 Err(_) => break,
             },
-            None => inputs.recv().unwrap_or(Input::HostClosed),
+            // Poll the backend too: a helper process that inherited its pipe
+            // would otherwise hide its exit.
+            None => match inputs.recv_timeout(Duration::from_millis(250)) {
+                Ok(i) => i,
+                Err(mpsc::RecvTimeoutError::Timeout) => match backend.as_mut().map(|b| b.child.try_wait()) {
+                    Some(Ok(Some(_))) => Input::BackendClosed,
+                    _ => continue,
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => Input::HostClosed,
+            },
         };
         match input {
+            // Already handled: the exit was seen by polling first.
+            Input::BackendClosed if backend.is_none() => {}
             Input::HostClosed => {
                 host_open = false;
                 match backend.as_mut() {
@@ -203,8 +286,11 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
             }
             Input::BackendClosed => {
                 if let Some(b) = backend.as_mut() {
-                    // stdout closes as the process exits; collect its status.
-                    let status = b.child.wait().ok();
+                    // The channel may have ended on a protocol error while
+                    // the backend still runs: close its input and give it a
+                    // moment to exit before killing it.
+                    b.close_stdin();
+                    let status = wait_or_kill(&mut b.child, Duration::from_secs(5)).ok();
                     if let Some(code) = status.and_then(|s| if s.success() { None } else { Some(s.code().unwrap_or(1)) }) {
                         eprintln!("neutron: the backend of {} exited with status {code}", particle.id);
                         backend_failed = Some(code);
@@ -220,7 +306,16 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
                 }
                 backend = None;
             }
-            Input::Host(m) => relay.on_host(m, &mut host, backend.as_mut(), core)?,
+            Input::Host(m) => {
+                if let Err(e) = relay.on_host(m, &mut host, backend.as_mut(), core) {
+                    if let Some(mut b) = backend.take() {
+                        let _ = b.child.kill();
+                        let _ = b.child.wait();
+                    }
+                    let _ = wait_or_kill(&mut host.child, HOST_EXIT_GRACE);
+                    return Err(e);
+                }
+            }
             Input::Backend(m) => relay.on_backend(m, &mut host, backend.as_mut().expect("backend")),
         }
     }
@@ -352,8 +447,14 @@ impl Relay<'_> {
                 let outcome = match method.as_str() {
                     "app.info" => Ok(self.info.clone()),
                     "app.quit" => {
-                        let qid = self.own_host_id();
-                        host.send(&Message::Request { id: qid, method: "app.quit".into(), params: json!({}) });
+                        // Before core.hello the host takes no requests;
+                        // closing its input quits it.
+                        if self.started {
+                            let qid = self.own_host_id();
+                            host.send(&Message::Request { id: qid, method: "app.quit".into(), params: json!({}) });
+                        } else {
+                            host.close_stdin();
+                        }
                         Ok(json!({}))
                     }
                     "shell.openExternal" => open_external(params["url"].as_str().unwrap_or_default()),

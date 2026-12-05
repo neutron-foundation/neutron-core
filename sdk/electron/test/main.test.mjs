@@ -164,3 +164,21 @@ test("ES module main: import from 'electron', loadFile with query and hash, defa
 	assert.ok(l.lines().includes('quit'), "app 'quit' fired when the launcher ended stdin")
 	assert.deepEqual(l.garbage, [])
 })
+
+test('events in the same read as the window.create reply reach the new window', async (t) => {
+	const l = new FakeLauncher(path.join(fixtures, 'race'), 'main.js')
+	t.after(() => l.kill())
+	l.answers['window.create'] = (params) => {
+		// Cork so the reply below and both events leave in one write.
+		l.child.stdin.cork()
+		process.nextTick(() => {
+			l.event('webview.loaded', { windowId: 7, url: params.url })
+			l.event('window.closed', { windowId: 7 })
+			l.child.stdin.uncork()
+		})
+		return { windowId: 7 }
+	}
+	l.ready()
+	for (const line of ['ready-to-show', 'loadFile resolved', 'closed', 'window-all-closed']) assert.equal(await l.waitForLine(line), line)
+	assert.deepEqual(l.garbage, [])
+})
