@@ -18,6 +18,9 @@ fn main() {
         println!("tray: skipped on this OS");
         return;
     }
+    // A panicking relay must end `neutron run`, not leave the macOS event
+    // loop spinning.
+    assert!(std::panic::catch_unwind(|| tray::run_on_worker(|| panic!("expected panic"))).is_err());
     tray::run_on_worker(check);
     println!("tray: ok");
 }
@@ -61,8 +64,13 @@ fn tray_window() -> windows_sys::Win32::Foundation::HWND {
 #[cfg(windows)]
 fn click_on_windows(events: &mpsc::Receiver<TrayEvent>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_LBUTTONUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
     let hwnd = tray_window();
     assert!(!hwnd.is_null(), "the tray window exists");
+    // Others can close a top-level window; the tray ignores it.
+    // SAFETY: sending to a live window.
+    unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0) };
+    assert_eq!(tray_window(), hwnd, "WM_CLOSE leaves the tray window");
     // SAFETY: posting to a live window.
     assert!(unsafe { PostMessageW(hwnd, WM_APP + 1, 1, WM_LBUTTONUP as isize) } != 0);
     assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), TrayEvent::Clicked);

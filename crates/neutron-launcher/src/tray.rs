@@ -100,8 +100,13 @@ fn read_icon(particle_dir: &Path, rel: &str) -> Result<Vec<u8>, Value> {
         return Err(bad(format!("icon {rel:?} is outside the particle")));
     }
     let bytes = std::fs::read(&path).map_err(|e| bad(format!("icon {rel:?}: {e}")))?;
-    if bytes.len() > 1 << 20 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if bytes.len() < 24 || bytes.len() > 1 << 20 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
         return Err(bad(format!("icon {rel:?} must be a PNG of at most 1 MiB")));
+    }
+    // Checked here, before any decoder allocates for it.
+    let dimension = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    if dimension(16) > 1024 || dimension(20) > 1024 {
+        return Err(bad(format!("icon {rel:?} is larger than 1024x1024")));
     }
     Ok(bytes)
 }
@@ -346,9 +351,8 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{toggle, Item, Spec, TrayEvent};
-    use dispatch2::DispatchQueue;
     use neutron_protocol as protocol;
-    use objc2::rc::Retained;
+    use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
@@ -369,23 +373,22 @@ mod imp {
         // No Dock icon and no menu bar: the launcher stays in the background.
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         app.finishLaunching();
-        let done = AtomicBool::new(false);
         LOOP_RUNNING.store(true, Ordering::SeqCst);
         let result = std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let r = f();
-                done.store(true, Ordering::SeqCst);
-                r
-            });
+            let worker = scope.spawn(f);
             // Waiting for events also runs blocks on the main queue, which
-            // is how the worker reaches the tray.
-            while !done.load(Ordering::SeqCst) {
-                let until = NSDate::dateWithTimeIntervalSinceNow(0.25);
-                // SAFETY: NSDefaultRunLoopMode is a constant AppKit defines.
-                let mode = unsafe { NSDefaultRunLoopMode };
-                if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
-                    app.sendEvent(&event);
-                }
+            // is how the worker reaches the tray. is_finished, unlike a flag
+            // set after f returns, is also true when f panics.
+            while !worker.is_finished() {
+                // As [NSApp run] does, drain what AppKit autoreleases each turn.
+                autoreleasepool(|_| {
+                    let until = NSDate::dateWithTimeIntervalSinceNow(0.25);
+                    // SAFETY: NSDefaultRunLoopMode is a constant AppKit defines.
+                    let mode = unsafe { NSDefaultRunLoopMode };
+                    if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                        app.sendEvent(&event);
+                    }
+                });
             }
             worker.join()
         });
@@ -399,8 +402,6 @@ mod imp {
         target: Retained<Target>,
         title: String,
         spec: Spec,
-        /// Menu item tag -> its `id` and whether it is a checkbox.
-        commands: Vec<(String, bool)>,
         events: Box<dyn Fn(TrayEvent) + Send>,
     }
 
@@ -421,8 +422,11 @@ mod imp {
             fn menu_item_clicked(&self, sender: &NSMenuItem) {
                 STATE.with_borrow_mut(|state| {
                     let Some(s) = state else { return };
-                    let Some((id, checkbox)) = usize::try_from(sender.tag()).ok().and_then(|i| s.commands.get(i)).cloned() else { return };
-                    let checked = if checkbox { toggle(&mut s.spec.menu, &id) } else { None };
+                    // The id travels on the item, so a click in a menu that
+                    // was open while tray.set replaced it still names its item.
+                    let Some(id) = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|id| id.to_string()) else { return };
+                    // None for items that are not (or no longer) checkboxes.
+                    let checked = toggle(&mut s.spec.menu, &id);
                     if let Some(c) = checked {
                         sender.setState(if c { NSControlStateValueOn } else { NSControlStateValueOff });
                     }
@@ -448,7 +452,7 @@ mod imp {
         }
     }
 
-    fn build_menu(list: &[Item], target: &Target, commands: &mut Vec<(String, bool)>, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    fn build_menu(list: &[Item], target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         for item in list {
@@ -466,15 +470,17 @@ mod imp {
             entry.setEnabled(enabled);
             match item {
                 Item::Normal { id, .. } | Item::Checkbox { id, .. } => {
-                    // SAFETY: as above.
-                    unsafe { entry.setTarget(Some(target)) };
-                    entry.setTag(commands.len() as isize);
-                    commands.push((id.clone(), matches!(item, Item::Checkbox { .. })));
+                    // SAFETY: as above; the represented object is the
+                    // NSString menuItemClicked: reads.
+                    unsafe {
+                        entry.setTarget(Some(target));
+                        entry.setRepresentedObject(Some(&NSString::from_str(id)));
+                    }
                     if let Item::Checkbox { checked, .. } = item {
                         entry.setState(if *checked { NSControlStateValueOn } else { NSControlStateValueOff });
                     }
                 }
-                Item::Submenu { items, .. } => entry.setSubmenu(Some(&build_menu(items, target, commands, mtm))),
+                Item::Submenu { items, .. } => entry.setSubmenu(Some(&build_menu(items, target, mtm))),
                 Item::Separator => unreachable!(),
             }
             menu.addItem(&entry);
@@ -505,7 +511,6 @@ mod imp {
             }
         }
         button.setToolTip((!s.spec.tooltip.is_empty()).then(|| NSString::from_str(&s.spec.tooltip)).as_deref());
-        s.commands.clear();
         if s.spec.menu.is_empty() {
             s.item.setMenu(None);
             // SAFETY: `target` lives as long as the status item.
@@ -514,36 +519,36 @@ mod imp {
                 button.setAction(Some(sel!(buttonClicked:)));
             }
         } else {
-            let menu = build_menu(&s.spec.menu, &s.target, &mut s.commands, mtm);
+            let menu = build_menu(&s.spec.menu, &s.target, mtm);
             s.item.setMenu(Some(&menu));
         }
         Ok(())
     }
 
-    /// Runs `f` on the main thread and waits for it.
-    fn on_main<R: Send>(f: impl FnOnce(MainThreadMarker) -> R + Send) -> R {
-        let mut result = None;
-        DispatchQueue::main().exec_sync(|| result = Some(f(MainThreadMarker::new().expect("the main queue runs on the main thread"))));
-        result.expect("exec_sync ran the block")
-    }
+    /// Runs `f` on the main thread (inline when already on it) and waits.
+    use dispatch2::run_on_main as on_main;
 
-    pub struct Tray;
+    /// Made only by `new`, which sets STATE; at most one at a time.
+    pub struct Tray(());
 
     impl Tray {
         pub fn new(_id: &str, title: &str, spec: Spec, events: Box<dyn Fn(TrayEvent) + Send>) -> Result<Tray, Value> {
             if !LOOP_RUNNING.load(Ordering::SeqCst) {
                 return Err(protocol::error("unsupported", "the macOS tray needs the launcher on the main thread"));
             }
+            if on_main(|_| STATE.with_borrow(Option::is_some)) {
+                return Err(protocol::error("internal", "there is a tray already"));
+            }
             let title = title.to_owned();
             on_main(move |mtm| {
                 let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-                let mut state = State { item, target: Target::new(mtm), title, spec, commands: Vec::new(), events };
+                let mut state = State { item, target: Target::new(mtm), title, spec, events };
                 if let Err(e) = apply(&mut state, mtm) {
                     NSStatusBar::systemStatusBar().removeStatusItem(&state.item);
                     return Err(e);
                 }
                 STATE.set(Some(state));
-                Ok(Tray)
+                Ok(Tray(()))
             })
         }
 
@@ -590,7 +595,7 @@ mod imp {
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
         GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
         TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-        SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     /// The icon's callback message.
@@ -607,7 +612,6 @@ mod imp {
 
     /// The tray, owned by its thread.
     struct State {
-        hwnd: HWND,
         /// The particle's icon, or `None` for the stock application icon.
         icon: Option<HICON>,
         spec: Spec,
@@ -655,18 +659,21 @@ mod imp {
         }
     }
 
-    fn notify(s: &State, message: u32) -> bool {
+    /// Calls Shell_NotifyIconW. Never call it while STATE is borrowed: it
+    /// waits on Explorer, and meanwhile this thread handles sent messages,
+    /// such as the icon's callbacks, that borrow STATE.
+    fn notify(hwnd: HWND, icon: Option<HICON>, tooltip: &str, message: u32) -> bool {
         // SAFETY: NOTIFYICONDATAW is plain data; zero is valid for every field.
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = s.hwnd;
+        data.hWnd = hwnd;
         data.uID = 1;
         if message != NIM_DELETE {
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.uCallbackMessage = WM_TRAY;
             // SAFETY: loads a stock icon.
-            data.hIcon = s.icon.unwrap_or_else(|| unsafe { LoadIconW(null_mut(), IDI_APPLICATION) });
-            for (dst, src) in data.szTip.iter_mut().zip(s.spec.tooltip.encode_utf16().take(127)) {
+            data.hIcon = icon.unwrap_or_else(|| unsafe { LoadIconW(null_mut(), IDI_APPLICATION) });
+            for (dst, src) in data.szTip.iter_mut().zip(tooltip.encode_utf16().take(127)) {
                 *dst = src;
             }
         }
@@ -674,12 +681,16 @@ mod imp {
         unsafe { Shell_NotifyIconW(message, &data) != 0 }
     }
 
-    fn set_icon(s: &mut State, image: Option<Rgba>) {
-        if let Some(old) = s.icon.take() {
-            // SAFETY: an icon this tray created.
-            unsafe { DestroyIcon(old) };
+    fn destroy_icon(icon: Option<HICON>) {
+        if let Some(icon) = icon {
+            // SAFETY: an icon this tray created and no longer shows.
+            unsafe { DestroyIcon(icon) };
         }
-        s.icon = image.as_ref().and_then(make_icon);
+    }
+
+    /// What `notify` needs, copied out of STATE.
+    fn shown() -> Option<(Option<HICON>, String)> {
+        STATE.with_borrow(|s| s.as_ref().map(|s| (s.icon, s.spec.tooltip.clone())))
     }
 
     /// Builds the menu; `commands[n - 1]` is command `n`'s id and whether it
@@ -744,23 +755,21 @@ mod imp {
         loop {
             let Some(command) = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.commands.try_recv().ok())) else { return };
             match command {
-                Command::Update(spec, image) => STATE.with_borrow_mut(|state| {
-                    if let Some(s) = state {
+                Command::Update(spec, image) => {
+                    let icon = image.as_ref().and_then(make_icon);
+                    let old = STATE.with_borrow_mut(|state| {
+                        let s = state.as_mut()?;
                         s.spec = spec;
-                        set_icon(s, image);
-                        notify(s, NIM_MODIFY);
-                    }
-                }),
+                        Some(std::mem::replace(&mut s.icon, icon))
+                    });
+                    let Some(old) = old else { return destroy_icon(icon) };
+                    // The old icon goes once the shell shows the new one.
+                    notify(hwnd, icon, &shown().map(|(_, t)| t).unwrap_or_default(), NIM_MODIFY);
+                    destroy_icon(old);
+                }
                 Command::Remove => {
-                    if let Some(mut s) = STATE.take() {
-                        notify(&s, NIM_DELETE);
-                        set_icon(&mut s, None);
-                    }
-                    // SAFETY: this thread's own window.
-                    unsafe {
-                        DestroyWindow(hwnd);
-                        PostQuitMessage(0);
-                    }
+                    // SAFETY: this thread's own window; WM_DESTROY cleans up.
+                    unsafe { DestroyWindow(hwnd) };
                     return;
                 }
             }
@@ -779,11 +788,24 @@ mod imp {
                 _ => {}
             },
             WM_COMMANDS => run_commands(hwnd),
-            m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => STATE.with_borrow(|s| {
-                if let Some(s) = s {
-                    notify(s, NIM_ADD);
+            // The window is top-level, so others can send it WM_CLOSE; only
+            // Tray's drop may close it.
+            WM_CLOSE => {}
+            // However the window goes, the icon goes and the thread ends, so
+            // Tray's drop never waits on a thread that cannot quit.
+            WM_DESTROY => {
+                if let Some(s) = STATE.take() {
+                    notify(hwnd, None, "", NIM_DELETE);
+                    destroy_icon(s.icon);
                 }
-            }),
+                // SAFETY: ends this thread's message loop.
+                unsafe { PostQuitMessage(0) };
+            }
+            m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                if let Some((icon, tooltip)) = shown() {
+                    notify(hwnd, icon, &tooltip, NIM_ADD);
+                }
+            }
             // SAFETY: the default handling for every other message.
             _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         }
@@ -811,15 +833,14 @@ mod imp {
                 let _ = ready.send(Err(protocol::error("unsupported", "cannot create the tray window")));
                 return;
             }
-            let mut state = State { hwnd, icon: None, spec, events, commands };
-            set_icon(&mut state, image);
-            if !notify(&state, NIM_ADD) {
-                set_icon(&mut state, None);
+            let icon = image.as_ref().and_then(make_icon);
+            if !notify(hwnd, icon, &spec.tooltip, NIM_ADD) {
+                destroy_icon(icon);
                 DestroyWindow(hwnd);
                 let _ = ready.send(Err(protocol::error("unsupported", "no notification area (Shell_NotifyIconW failed)")));
                 return;
             }
-            STATE.set(Some(state));
+            STATE.set(Some(State { icon, spec, events, commands }));
             let _ = ready.send(Ok(hwnd as usize));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -955,12 +976,14 @@ mod tests {
     fn icons_must_be_pngs_inside_the_particle() {
         let dir = std::env::temp_dir().join(format!("neutron-tray-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("p")).unwrap();
-        std::fs::write(dir.join("p/icon.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let header = |w: u32, h: u32| [&b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..], &w.to_be_bytes(), &h.to_be_bytes(), b"rest"].concat();
+        std::fs::write(dir.join("p/icon.png"), header(1024, 16)).unwrap();
+        std::fs::write(dir.join("p/huge.png"), header(16, 1025)).unwrap();
         std::fs::write(dir.join("p/icon.txt"), b"text").unwrap();
         std::fs::write(dir.join("secret.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         let p = dir.join("p");
         assert!(read_icon(&p, "icon.png").is_ok());
-        for bad in ["icon.txt", "../secret.png", "/etc/passwd", "missing.png"] {
+        for bad in ["icon.txt", "huge.png", "../secret.png", "/etc/passwd", "missing.png"] {
             assert!(read_icon(&p, bad).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
