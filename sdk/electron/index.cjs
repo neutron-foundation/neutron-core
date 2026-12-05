@@ -11,6 +11,7 @@
 // - Pages never get Node.js: options that would give it to them throw.
 // - IPC wire encoding: the payload is the array of Electron arguments, in
 //   both directions. See unpack().
+const { randomUUID } = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -64,6 +65,12 @@ function strict(target, name) {
 			if (typeof prop === 'symbol' || prop in t || PROBES.has(prop)) return Reflect.get(t, prop, receiver)
 			throw notSupported(`${name}.${prop}`)
 		},
+		// Electron properties such as win.fullScreen or app.badgeCount have
+		// effects; storing them silently would pretend they worked.
+		set(t, prop, value, receiver) {
+			if (typeof prop === 'symbol' || prop in t) return Reflect.set(t, prop, value, receiver)
+			throw notSupported(`setting ${name}.${prop}`)
+		},
 	})
 }
 
@@ -100,9 +107,30 @@ function unpack(payload) {
 	return Array.isArray(payload) ? payload : payload == null ? [] : [payload]
 }
 
+// JSON turns undefined into null. Dropping trailing undefined arguments keeps
+// the receiver's default parameters working; one in the middle arrives as null.
+function pack(args) {
+	let n = args.length
+	while (n > 0 && args[n - 1] === undefined) n--
+	return args.slice(0, n)
+}
+
 // An EventEmitter that warns once when a listener is added for an event
 // Neutron never emits, since Electron apps register platform events
 // unconditionally and throwing would stop them from loading.
+//
+// Events that apps use as security guards (blocking navigation, rejecting
+// certificates, answering logins) throw instead: an app that relies on them
+// must not run believing it is protected.
+const GUARD_EVENTS = new Set([
+	'will-navigate',
+	'will-frame-navigate',
+	'will-redirect',
+	'web-contents-created',
+	'certificate-error',
+	'select-client-certificate',
+	'login',
+])
 class Emitter extends EventEmitter {
 	constructor(label, events) {
 		super()
@@ -112,6 +140,8 @@ class Emitter extends EventEmitter {
 }
 for (const m of ['on', 'addListener', 'once', 'prependListener', 'prependOnceListener']) {
 	Emitter.prototype[m] = function (event, listener) {
+		if (typeof event === 'string' && GUARD_EVENTS.has(event))
+			throw notSupported(`${this._label} event '${event}'`, 'Neutron never emits it, so a listener would not guard anything; restrict pages with the manifest instead')
 		if (typeof event === 'string' && !this._supportedEvents.has(event))
 			warn(`${this._label} event '${event}' is never emitted by Neutron yet; its listeners will not run`)
 		return EventEmitter.prototype[m].call(this, event, listener)
@@ -120,9 +150,17 @@ for (const m of ['on', 'addListener', 'once', 'prependListener', 'prependOnceLis
 
 // ---- app -------------------------------------------------------------------
 
-function readyOnly(name) {
-	if (!readyInfo) throw new Error(`${name} is only available after the app is ready in Neutron; call it after app.whenReady()`)
-	return readyInfo
+// The launcher passes the app's identity in the environment, so these work
+// before 'ready' as in Electron. readyInfo is the fallback for older launchers.
+const envInfo = {
+	name: process.env.NEUTRON_APP_NAME,
+	version: process.env.NEUTRON_APP_VERSION,
+	dataDir: process.env.NEUTRON_APP_DATA_DIR,
+}
+function appInfo(name, key) {
+	const value = envInfo[key] ?? readyInfo?.[key]
+	if (value === undefined) throw new Error(`${name} is only available after the app is ready in Neutron; call it after app.whenReady()`)
+	return value
 }
 
 class App extends Emitter {
@@ -139,10 +177,10 @@ class App extends Emitter {
 		return this.getName()
 	}
 	getName() {
-		return readyOnly('app.getName()').name
+		return appInfo('app.getName()', 'name')
 	}
 	getVersion() {
-		return readyOnly('app.getVersion()').version
+		return appInfo('app.getVersion()', 'version')
 	}
 	getAppPath() {
 		return appDir
@@ -151,7 +189,7 @@ class App extends Emitter {
 		switch (name) {
 			case 'userData':
 			case 'sessionData':
-				return readyOnly(`app.getPath('${name}')`).dataDir
+				return appInfo(`app.getPath('${name}')`, 'dataDir')
 			case 'temp':
 				return os.tmpdir()
 			case 'home':
@@ -174,9 +212,10 @@ class App extends Emitter {
 	exit(code = 0) {
 		process.exit(code)
 	}
-	// Stubs: the Neutron launcher decides how many instances of a particle run,
-	// so the backend always holds the lock and 'second-instance' never fires.
+	// Stubs: Neutron has no single-instance lock yet, so every instance gets
+	// the lock and 'second-instance' never fires.
 	requestSingleInstanceLock() {
+		warn('app.requestSingleInstanceLock() always succeeds in Neutron; a second launch starts a second instance')
 		return true
 	}
 	hasSingleInstanceLock() {
@@ -200,8 +239,15 @@ const whenReady = api.app.ready().then((info) => {
 })
 
 api.app.on('window-all-closed', () => {
-	if (app.listenerCount('window-all-closed') > 0) app.emit('window-all-closed')
-	else app.quit()
+	if (app.listenerCount('window-all-closed') === 0) return app.quit()
+	app.emit('window-all-closed')
+	// The usual handler skips app.quit() on macOS and waits for 'activate'
+	// from the dock, which Neutron never emits; without this the particle
+	// would keep running with no window to bring back.
+	if (process.platform === 'darwin' && !quitting && allWindows.size === 0) {
+		warn("quitting after 'window-all-closed' on macOS: Neutron has no dock 'activate' event yet")
+		app.quit()
+	}
 })
 api.app.on('quit', () => app.emit('quit', makeEvent(), 0))
 
@@ -214,25 +260,28 @@ const byNativeId = new Map() // protocol windowId -> window
 const WINDOW_OPTIONS = new Set(['width', 'height', 'title', 'show', 'webPreferences'])
 const PAGE_NODE = 'Neutron pages never get Node.js or a weakened sandbox; move that code to the backend and call it over IPC'
 
-function checkWebPreferences(prefs = {}) {
+// Options are checked for truthiness, as Electron reads them: `nodeIntegration:
+// 1` enables Node there, so it must be refused here too.
+function checkWebPreferences(prefs) {
+	prefs ??= {}
 	const deny = (option) => {
 		throw new Error(`webPreferences.${option} is not allowed in Neutron: ${PAGE_NODE} (see docs/electron.md)`)
 	}
-	if (prefs.nodeIntegration === true) deny('nodeIntegration: true')
-	if (prefs.nodeIntegrationInWorker === true) deny('nodeIntegrationInWorker: true')
-	if (prefs.nodeIntegrationInSubFrames === true) deny('nodeIntegrationInSubFrames: true')
-	if (prefs.contextIsolation === false) deny('contextIsolation: false')
-	if (prefs.sandbox === false) deny('sandbox: false')
-	if (prefs.webSecurity === false) deny('webSecurity: false')
-	if (prefs.allowRunningInsecureContent === true) deny('allowRunningInsecureContent: true')
-	if (prefs.enableRemoteModule === true) deny('enableRemoteModule: true')
+	const off = (key) => key in prefs && prefs[key] !== undefined && !prefs[key]
+	for (const key of ['nodeIntegration', 'nodeIntegrationInWorker', 'nodeIntegrationInSubFrames', 'allowRunningInsecureContent', 'enableRemoteModule'])
+		if (prefs[key]) deny(`${key}: true`)
+	for (const key of ['contextIsolation', 'sandbox', 'webSecurity']) if (off(key)) deny(`${key}: false`)
+	// Settings that restrict the page; ignoring them would leave it less
+	// restricted than the app asked for.
+	for (const key of ['devTools', 'javascript']) if (off(key)) throw notSupported(`webPreferences.${key}: false`)
+	for (const key of ['partition', 'session']) if (prefs[key] !== undefined) throw notSupported(`webPreferences.${key}`, 'each particle has one profile')
 	if (prefs.preload !== undefined)
 		throw new Error(
 			'webPreferences.preload is not supported by Neutron: pages have no preload world and no Node.js. ' +
 				"Load the preload's contextBridge code as a page script after sdk/electron/renderer.js instead (see docs/electron.md, \"Preload scripts\")",
 		)
 	for (const key of Object.keys(prefs))
-		if (!['nodeIntegration', 'nodeIntegrationInWorker', 'nodeIntegrationInSubFrames', 'contextIsolation', 'sandbox', 'webSecurity', 'allowRunningInsecureContent', 'enableRemoteModule'].includes(key))
+		if (!['nodeIntegration', 'nodeIntegrationInWorker', 'nodeIntegrationInSubFrames', 'contextIsolation', 'sandbox', 'webSecurity', 'allowRunningInsecureContent', 'enableRemoteModule', 'devTools', 'javascript'].includes(key))
 			warn(`webPreferences.${key} is ignored by Neutron`)
 }
 
@@ -339,7 +388,14 @@ class BrowserWindow extends Emitter {
 			if (this._width !== undefined) params.width = this._width
 			if (this._height !== undefined) params.height = this._height
 			if (this._titleSet) params.title = this._title
-			this._creating = api.windows.create(params).then((native) => this._attach(native))
+			this._creating = api.windows.create(params).then(
+				(native) => this._attach(native),
+				(e) => {
+					// Let a later load try again instead of failing forever.
+					this._creating = null
+					throw e
+				},
+			)
 			started = this._creating
 		} else started = this._nativeWindow().then((native) => native.navigate(url))
 		return started.then(() => loaded)
@@ -347,8 +403,22 @@ class BrowserWindow extends Emitter {
 
 	loadURL(url, options) {
 		if (options && Object.keys(options).length) throw notSupported('loadURL options', Object.keys(options).join(', '))
-		url = String(url)
-		return this._load(url.startsWith('file:') ? particleURL(fileURLToPath(url)) : url)
+		let parsed
+		try {
+			parsed = new URL(String(url))
+		} catch {
+			return Promise.reject(new TypeError(`loadURL: invalid URL: ${url}`))
+		}
+		if (parsed.protocol === 'file:') {
+			try {
+				return this._load(particleURL(fileURLToPath(parsed), { search: parsed.search, hash: parsed.hash }))
+			} catch (e) {
+				return Promise.reject(e)
+			}
+		}
+		if (!['particle:', 'https:', 'http:'].includes(parsed.protocol))
+			return Promise.reject(notSupported(`loadURL with a ${parsed.protocol} URL`, 'use particle:, https:, http:, or file: inside the content directory'))
+		return this._load(parsed.href)
 	}
 	loadFile(file, options) {
 		return this._load(particleURL(file, options))
@@ -409,30 +479,51 @@ class WebContents extends Emitter {
 		if (win._destroyed) throw new Error('Object has been destroyed')
 		// Without a page there is nobody to receive it, as in Electron.
 		if (!win._hasNative()) return
-		win._nativeWindow().then((native) => native.send(String(channel), args)).catch(report)
+		win._nativeWindow().then((native) => native.send(String(channel), pack(args))).catch(report)
 	}
 	// The script's completion value comes back through the page bridge on a
 	// reserved channel, so it resolves only on pages that have window.neutron.
-	executeJavaScript(code) {
+	//
+	// Any script on the page can send on that channel, so the token is random
+	// and the reply must come from the origin the script was run on. The
+	// script uses eval, so a page CSP without 'unsafe-eval' makes it reject.
+	async executeJavaScript(code) {
 		const win = this._window
-		if (win._destroyed) return Promise.reject(new Error('Object has been destroyed'))
-		const token = nextExecToken++
+		if (win._destroyed) throw new Error('Object has been destroyed')
+		// Electron queues scripts until the first page has loaded.
+		if (!win._readyToShow) await new Promise((resolve) => this.once('did-finish-load', resolve))
+		if (win._destroyed) throw new Error('Object has been destroyed')
+		const token = randomUUID()
+		const origin = originOf(win._url)
+		const t = JSON.stringify(token)
+		const ch = JSON.stringify(EXEC_CHANNEL)
 		const script = `(() => {
-  const reply = (r) => { try { window.neutron.send(${JSON.stringify(EXEC_CHANNEL)}, r) } catch (e) { try { window.neutron.send(${JSON.stringify(EXEC_CHANNEL)}, { token: ${token}, error: 'result is not JSON-serializable' }) } catch {} } }
-  const fail = (e) => reply({ token: ${token}, error: String(e && e.message || e) })
+  const reply = (r) => { try { window.neutron.send(${ch}, r) } catch (e) { try { window.neutron.send(${ch}, { token: ${t}, error: 'result is not JSON-serializable' }) } catch {} } }
+  const fail = (e) => reply({ token: ${t}, error: String(e && e.message || e) })
+  reply({ token: ${t}, started: true })
   try {
-    Promise.resolve((0, eval)(${JSON.stringify(String(code))})).then((v) => reply({ token: ${token}, value: v === undefined ? null : JSON.parse(JSON.stringify(v) ?? 'null') }), fail)
+    Promise.resolve((0, eval)(${JSON.stringify(String(code))})).then((v) => reply({ token: ${t}, value: v === undefined ? null : JSON.parse(JSON.stringify(v) ?? 'null') }), fail)
   } catch (e) { fail(e) }
 })()`
 		return new Promise((resolve, reject) => {
-			execPending.set(token, { resolve, reject, win })
+			// Without a bridge on the page no reply ever comes; give up rather
+			// than keep the promise pending forever. Once the script reports that
+			// it started, it may take as long as it needs.
+			const timer = setTimeout(() => {
+				execPending.delete(token)
+				reject(new Error(`executeJavaScript: the page did not start the script within ${EXEC_TIMEOUT_MS / 1000} s; it may have no window.neutron (see docs/electron.md)`))
+			}, EXEC_TIMEOUT_MS)
+			timer.unref()
+			const settle = (fn) => (value) => {
+				clearTimeout(timer)
+				execPending.delete(token)
+				fn(value)
+			}
+			execPending.set(token, { resolve: settle(resolve), reject: settle(reject), started: () => clearTimeout(timer), win, origin })
 			win
 				._nativeWindow()
 				.then((native) => native.executeScript(script))
-				.catch((e) => {
-					execPending.delete(token)
-					reject(e)
-				})
+				.catch(settle(reject))
 		})
 	}
 	getURL() {
@@ -449,13 +540,13 @@ class WebContents extends Emitter {
 	}
 }
 
-let nextExecToken = 1
+const EXEC_TIMEOUT_MS = 30_000
 const execPending = new Map()
-api.ipc.on(EXEC_CHANNEL, (payload, { windowId }) => {
-	const pending = execPending.get(payload?.token)
-	if (!pending || pending.win._native?.id !== windowId) return
-	execPending.delete(payload.token)
-	if (payload.error !== undefined) pending.reject(new Error(String(payload.error)))
+api.ipc.on(EXEC_CHANNEL, (payload, { windowId, origin }) => {
+	const pending = typeof payload?.token === 'string' ? execPending.get(payload.token) : undefined
+	if (!pending || pending.win._native?.id !== windowId || pending.origin !== origin) return
+	if (payload.started === true) pending.started()
+	else if (payload.error !== undefined) pending.reject(new Error(String(payload.error)))
 	else pending.resolve(payload.value)
 })
 
@@ -470,15 +561,30 @@ function senderFor(windowId) {
 		send(channel, ...args) {
 			const native = api.windows.get(windowId)
 			if (!native) throw new Error('Object has been destroyed')
-			native.send(String(channel), args).catch(report)
+			native.send(String(channel), pack(args)).catch(report)
 		},
 	}
 }
 
+// Origin as the protocol reports it: scheme://host[:port], also for
+// particle: URLs, whose WHATWG origin is the opaque "null".
+function originOf(url) {
+	try {
+		const u = new URL(url)
+		return `${u.protocol}//${u.host}`
+	} catch {
+		return null
+	}
+}
+
+// Only `origin` comes from the host and is authoritative. The window's last
+// loaded URL may belong to an earlier page or another frame, so it is used
+// as senderFrame.url only when its origin matches the sender's.
 function ipcEvent({ windowId, origin }, withReply) {
 	const sender = senderFor(windowId)
 	const win = byNativeId.get(windowId)
-	const event = { sender, senderFrame: { origin, url: win?._url || origin }, processId: 0, frameId: 0 }
+	const url = win && originOf(win._url) === origin ? win._url : origin + '/'
+	const event = { sender, senderFrame: { origin, url }, processId: 0, frameId: 0 }
 	if (withReply) event.reply = (channel, ...args) => sender.send(channel, ...args)
 	return event
 }
@@ -642,3 +748,14 @@ exports.contextBridge = unsupportedModule('contextBridge in the backend', RENDER
 exports.ipcRenderer = unsupportedModule('ipcRenderer in the backend', RENDERER_ONLY)
 exports.webFrame = unsupportedModule('webFrame in the backend', RENDERER_ONLY)
 exports.webUtils = unsupportedModule('webUtils in the backend', RENDERER_ONLY)
+
+// Names Electron has that are not listed above, such as `remote` (removed in
+// Electron 14) or newer modules, throw like the stand-ins instead of reading
+// as undefined. The `exports.X =` lines above still let Node's ESM loader
+// find the named exports.
+module.exports = new Proxy(exports, {
+	get(t, prop, receiver) {
+		if (typeof prop === 'symbol' || prop in t || PROBES.has(prop) || prop === 'default') return Reflect.get(t, prop, receiver)
+		throw notSupported(`electron.${prop}`)
+	},
+})

@@ -80,30 +80,32 @@ Electron's `invoke` and `send` take any number of arguments; Neutron's take one 
 | API | Notes |
 | --- | --- |
 | `app.whenReady()`, `app.isReady()`, `app.on('ready')` | After the launcher's `app.ready`. |
-| `app.on('window-all-closed')` | When the last window closes. Without a listener the app quits, as in Electron on Windows and Linux. |
+| `app.on('window-all-closed')` | When the last window closes. Without a listener the app quits, as in Electron on Windows and Linux. On macOS the app quits after the listeners run even if they did not call `app.quit()`, because Neutron has no dock `'activate'` event to reopen a window from. |
 | `app.on('before-quit' \| 'will-quit')` | Emitted by `app.quit()` (also the default quit above), `preventDefault()` cancels. Not emitted when the launcher quits on its own. |
 | `app.on('quit')` | When the launcher ends the backend's stdin, just before exit. |
 | `app.quit()`, `app.exit(code)` | |
-| `app.getName()`, `app.name`, `app.getVersion()` | From the manifest, via `app.ready`; after ready only. |
-| `app.getPath(name)` | `'userData'` and `'sessionData'` are `dataDir` from `app.ready` (after ready only); `'temp'`, `'home'`. Other names throw. |
+| `app.getName()`, `app.name`, `app.getVersion()` | From the manifest, passed by the launcher in `NEUTRON_APP_NAME` and `NEUTRON_APP_VERSION`; available before ready. |
+| `app.getPath(name)` | `'userData'` and `'sessionData'` are the particle's data directory (`NEUTRON_APP_DATA_DIR`); `'temp'`, `'home'`. Other names throw. |
 | `app.getAppPath()` | The particle directory. |
-| `app.requestSingleInstanceLock()`, `hasSingleInstanceLock()`, `releaseSingleInstanceLock()` | Stubs: always `true`. The launcher decides how many instances run; `'second-instance'` never fires. |
+| `app.requestSingleInstanceLock()`, `hasSingleInstanceLock()`, `releaseSingleInstanceLock()` | Stubs: always `true`, with a warning. Neutron has no single-instance lock yet, so a second launch starts a second instance and `'second-instance'` never fires. |
 | `new BrowserWindow({ width, height, title, show, webPreferences })` | `show: false` creates a hidden window, but `show()` on it then throws (the protocol has no `window.show`). |
-| `win.loadURL(url)`, `win.loadFile(path, { query, search, hash })` | Resolve on `did-finish-load`. |
+| `win.loadURL(url)`, `win.loadFile(path, { query, search, hash })` | Resolve on `did-finish-load`. `loadURL` takes `particle:`, `https:`, and `http:` URLs, and `file:` URLs inside the content directory (mapped to `particle://app/`, keeping query and hash); other schemes and invalid URLs reject. A load that fails never resolves. |
 | `win.close()`, `win.destroy()`, `win.focus()`, `win.show()`, `win.isDestroyed()` | `close` emits a preventable `'close'`. |
 | `win.setTitle(t)`, `win.getTitle()` | `getTitle` returns the last title set from the backend, or the app name; Neutron cannot read the page's `<title>`. |
 | `win.on('close' \| 'closed' \| 'ready-to-show')` | `'close'` after the user closed the window cannot be prevented. |
 | `win.id`, `BrowserWindow.getAllWindows()`, `fromId(id)`, `fromWebContents(wc)` | |
 | `win.webContents.send(channel, ...args)` | |
-| `win.webContents.executeJavaScript(code)` | Resolves with the JSON value of the code's completion (awaited if a promise), rejects with its error. Needs `window.neutron` on the page, so it only resolves on allowed origins. |
+| `win.webContents.executeJavaScript(code)` | Resolves with the JSON value of the code's completion (awaited if a promise), rejects with its error. Waits for the first page load. Needs `window.neutron` on the page: on other origins it rejects after 30 s. The result is accepted only from the origin the script was run on, with a random token. The script runs through `eval`, so a page whose CSP lacks `'unsafe-eval'` makes it reject. |
 | `webContents.on('did-finish-load' \| 'destroyed')`, `getURL()`, `loadURL`, `loadFile`, `isDestroyed()`, `id` | |
 | `ipcMain.handle`, `handleOnce`, `removeHandler` | A thrown error rejects the page's promise with its message. |
-| `ipcMain.on`, `once`, `addListener`, `removeListener`, `off`, `removeAllListeners` | The event has `sender` (the window's `webContents`, with `send`), `reply(channel, ...args)`, `senderFrame.origin`, `senderFrame.url`. |
+| `ipcMain.on`, `once`, `addListener`, `removeListener`, `off`, `removeAllListeners` | The event has `sender` (the window's `webContents`, with `send`), `reply(channel, ...args)`, `senderFrame.origin`, `senderFrame.url`. Only `origin` comes from the engine and is authoritative; `url` is the window's loaded page when it has the same origin, otherwise `origin + '/'`. |
 | `dialog.showOpenDialog([win], { title, properties })` | Returns `{ canceled, filePaths }`. `properties`: `openFile`, `openDirectory`, `multiSelections`; others and other options are ignored with a warning. Without `win`, uses the first open window. |
 | `shell.openExternal(url)` | `https:`, `http:`, and `mailto:` only; others reject (`denied`). |
 | `clipboard.readText()`, `clipboard.writeText(text)` | Asynchronous (return promises). |
 | Renderer: `ipcRenderer.invoke`, `send`, `on`, `once`, `addListener`, `off`, `removeListener`, `removeAllListeners` | `window.neutronElectron.ipcRenderer`. Listeners get `(event, ...args)`; `event.sender` is `ipcRenderer`. |
-| Renderer: `contextBridge.exposeInMainWorld(name, api)` | Defines a read-only `window[name]`; throws if it exists. |
+| Renderer: `contextBridge.exposeInMainWorld(name, api)` | Defines a read-only `window[name]` and freezes `api` (its top level), so page scripts cannot replace its functions; throws if `window[name]` exists. |
+
+IPC arguments are sent as JSON, in both directions. `undefined` becomes `null`, except that trailing `undefined` arguments are dropped so the receiver's default parameters apply.
 
 ## Not supported yet
 
@@ -111,10 +113,13 @@ These throw an `Error` whose message names the API and says Neutron does not sup
 
 - Modules: `autoUpdater`, `BaseWindow`, `BrowserView`, `contentTracing`, `crashReporter`, `desktopCapturer`, `globalShortcut`, `inAppPurchase`, `Menu`, `MenuItem`, `MessageChannelMain`, `nativeImage`, `nativeTheme`, `net`, `netLog`, `Notification`, `powerMonitor`, `powerSaveBlocker`, `protocol`, `pushNotifications`, `safeStorage`, `screen`, `session`, `ShareMenu`, `systemPreferences`, `TouchBar`, `Tray`, `utilityProcess`, `View`, the `webContents` module (use `win.webContents`), `WebContentsView`, `webFrameMain`.
 - Renderer modules in the backend: `contextBridge`, `ipcRenderer`, `webFrame`, `webUtils`.
-- Every member of `app`, `BrowserWindow`, `webContents`, `ipcMain`, `dialog`, `shell`, and `clipboard` not in the table above, for example `app.dock`, `app.setBadgeCount`, `app.getPath('documents')`, `win.maximize`, `win.setBounds`, `win.webContents.openDevTools`, `dialog.showSaveDialog`, `dialog.showMessageBox`, `shell.openPath`, `clipboard.readImage`.
+- Any other name on `require('electron')`, such as `remote`. `electron/main` and `electron/common` resolve to the same module; `electron/renderer` does not resolve in the backend.
+- Every member of `app`, `BrowserWindow`, `webContents`, `ipcMain`, `dialog`, `shell`, and `clipboard` not in the table above, for example `app.dock`, `app.setBadgeCount`, `app.getPath('documents')`, `win.maximize`, `win.setBounds`, `win.webContents.openDevTools`, `dialog.showSaveDialog`, `dialog.showMessageBox`, `shell.openPath`, `clipboard.readImage`. Setting a property these objects do not have (`win.fullScreen = true`, `app.badgeCount = 3`) throws too.
 - `loadURL` options (`userAgent`, `extraHeaders`, `postData`, ...), and `show()` on a window created with `show: false`.
 - Renderer: `ipcRenderer.sendSync`, `sendToHost`, `postMessage`, `contextBridge.exposeInIsolatedWorld`.
-- Always refused, not "yet": `webPreferences.preload`, `nodeIntegration`, `nodeIntegrationInWorker`, `nodeIntegrationInSubFrames: true`, `contextIsolation: false`, `sandbox: false`, `webSecurity: false`, `allowRunningInsecureContent: true`, `enableRemoteModule: true`.
+- Settings that would restrict the page more than Neutron does: `webPreferences.partition`, `session`, `devTools: false`, `javascript: false`. A particle has one profile, and devtools and JavaScript cannot be turned off per window yet.
+- Listeners for events apps use as security guards: `will-navigate`, `will-frame-navigate`, `will-redirect`, `web-contents-created`, `certificate-error`, `select-client-certificate`, `login`. Neutron never emits them, so a listener would guard nothing; restrict where pages can go with the manifest's `allowOrigins` instead.
+- Always refused, not "yet": `webPreferences.preload`, `nodeIntegration`, `nodeIntegrationInWorker`, `nodeIntegrationInSubFrames: true` (any truthy value of these), `contextIsolation: false`, `sandbox: false`, `webSecurity: false`, `allowRunningInsecureContent: true`, `enableRemoteModule: true`.
 
 Event listeners are the exception: registering one for an event Neutron never emits (`app.on('activate')`, `win.on('resize')`) warns once on stderr instead of throwing, because apps register platform events unconditionally and throwing would stop them from starting. Those listeners never run.
 

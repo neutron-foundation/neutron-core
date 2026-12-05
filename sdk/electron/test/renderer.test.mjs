@@ -61,6 +61,12 @@ test('invoke and send encode the arguments as an array payload', async () => {
 	])
 })
 
+test('trailing undefined arguments are dropped so default parameters apply', () => {
+	const { window, calls } = page()
+	window.neutronElectron.ipcRenderer.send('x', 1, undefined, 2, undefined, undefined)
+	assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['send', 'x', [1, null, 2]]])
+})
+
 test('invoke rejects with the handler error like Electron', async () => {
 	const { window } = page({ invoke: () => Promise.reject(new Error('kaboom')) })
 	await assert.rejects(window.neutronElectron.ipcRenderer.invoke('boom'), { message: "Error invoking remote method 'boom': Error: kaboom" })
@@ -88,6 +94,16 @@ test('on unpacks the payload into (event, ...args); off, once, removeAllListener
 	assert.deepEqual(once, [1])
 	assert.equal(count('one'), 0)
 
+	// once() after on() with the same function removes the once registration.
+	const both = []
+	const f = (e, n) => both.push(n)
+	ipcRenderer.on('both', f).once('both', f)
+	emit('both', [1])
+	emit('both', [2])
+	assert.deepEqual(both, [1, 1, 2])
+	assert.equal(count('both'), 1)
+	ipcRenderer.removeAllListeners('both')
+
 	ipcRenderer.on('x', () => {}).on('x', () => {}).on('y', () => {})
 	ipcRenderer.removeAllListeners('x')
 	assert.equal(count('x'), 0)
@@ -109,6 +125,8 @@ test('contextBridge.exposeInMainWorld assigns a read-only property on window', (
 	assert.equal(typeof p.run('window.api.add'), 'function')
 	p.run('window.api = null')
 	assert.notEqual(p.window.api, null)
+	p.run('window.api.add = () => "replaced"')
+	assert.notEqual(p.run('window.api.add(1, 2)'), 'replaced')
 	assert.throws(() => contextBridge.exposeInMainWorld('api', {}), /existing property/)
 	assert.throws(() => contextBridge.exposeInMainWorld('neutron', {}), /existing property/)
 })
