@@ -1,6 +1,6 @@
 // Backend of the Counter example: owns the count, persists it in the
 // particle's data directory, and pushes changes to its window.
-import { app, windows, ipc } from '@neutron/api'
+import { app, appMenu, windows, ipc } from '@neutron/api'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -13,12 +13,22 @@ try {
 
 const win = await windows.create({ title: `Counter on ${info.engine} ${info.engineVersion}`, width: 480, height: 320 })
 
-ipc.handle('count.get', () => count)
-ipc.handle('count.add', (n) => {
-	if (!Number.isInteger(n)) throw new Error('n must be an integer')
-	count += n
+function setCount(n) {
+	count = n
 	writeFileSync(file, JSON.stringify({ count }))
 	win.send('count.changed', count)
 	console.log(`count is now ${count}`) // goes to stderr, not the protocol
 	return count
+}
+
+ipc.handle('count.get', () => count)
+ipc.handle('count.add', (n) => {
+	if (!Number.isInteger(n)) throw new Error('n must be an integer')
+	return setCount(count + n)
 })
+
+// A menu bar, on cores that have one.
+if (info.capabilities.includes('app-menu')) {
+	await appMenu.set([{ label: 'Count', submenu: [{ id: 'add', label: 'Add One', accelerator: 'CmdOrCtrl+Shift+A' }, { id: 'reset', label: 'Reset' }] }])
+	appMenu.on('click', ({ id }) => setCount(id === 'add' ? count + 1 : 0))
+}
