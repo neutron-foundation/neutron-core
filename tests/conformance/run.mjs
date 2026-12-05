@@ -52,6 +52,7 @@ const host = startHost(
 	[
 		'--neutron-particle=dev.neutron.conformance',
 		`--neutron-profile=${join(work, 'profile')}`,
+		'--neutron-name=Conformance',
 		`--neutron-content=${content}`,
 		`--neutron-debug-port=${port}`,
 		...extra,
@@ -107,7 +108,8 @@ async function appMenuChecks(windowId) {
 	// (whether Copy is enabled depends on the page's selection).
 	const shape = (items) => items.map((i) => (i.separator ? '-' : [i.label, i.enabled, i.checked, i.key, i.modifiers.join('+'), i.submenu ? shape(i.submenu) : null]))
 	const expected = [
-		['App', true, false, '', '', [['About Conformance', true, false, '', '', null], '-', ['Quit', true, false, 'q', cmd, null]]],
+		// Hosts that take --neutron-name may name the quit role after the app.
+		['App', true, false, '', '', [['About Conformance', true, false, '', '', null], '-', [/^Quit( Conformance)?$/, true, false, 'q', cmd, null]]],
 		[
 			'File', true, false, '', '',
 			[
@@ -120,9 +122,17 @@ async function appMenuChecks(windowId) {
 			],
 		],
 		['Edit', true, false, '', '', [['Copy', '?', false, 'c', cmd, null], ['Paste Here', false, false, 'v', cmd, null]]],
-		['Gone', false, false, '', '', [['X', true, false, '', '', null]]],
+		// Items of a disabled submenu may report themselves disabled too.
+		['Gone', false, false, '', '', [['X', '?', false, '', '', null]]],
 	]
-	const matches = (a, e) => e === '?' || (Array.isArray(e) ? Array.isArray(a) && a.length === e.length && e.every((x, i) => matches(a[i], x)) : a === e)
+	// A list may go on past the expected items after a separator: macOS adds
+	// its own section (AutoFill, Dictation, Emoji & Symbols) to an Edit menu.
+	const matches = (a, e) =>
+		e === '?' ||
+		(e instanceof RegExp && typeof a === 'string' && e.test(a)) ||
+		(Array.isArray(e)
+			? Array.isArray(a) && (a.length === e.length || (a.length > e.length && a[e.length] === '-')) && e.every((x, i) => matches(a[i], x))
+			: a === e)
 	if (!hooks) return report(null, 'application menu contents', 'host has no test-hooks')
 
 	const built = await read()
@@ -142,7 +152,8 @@ async function appMenuChecks(windowId) {
 		const r = await setMenu(bad)
 		report(r.error?.code === 'bad_params', 'a malformed application menu gets bad_params', `${JSON.stringify(bad)}: ${JSON.stringify(r.error)}`)
 	}
-	report(JSON.stringify(await read()) === JSON.stringify(built), 'a malformed application menu leaves the current one')
+	const kept = shape((await read()) ?? [])
+	report(matches(kept, expected), 'a malformed application menu leaves the current one', JSON.stringify(kept))
 
 	const click = (path) => request('test.clickAppMenu', { path })
 	const clicked = (id) => waitEvent((m) => m.event === 'menu.clicked' && m.params.id === id, 5000).catch(() => null)

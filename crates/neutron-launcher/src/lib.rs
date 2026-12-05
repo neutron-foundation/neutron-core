@@ -194,6 +194,7 @@ fn host_command(particle: &Particle, core: &InstalledCore, options: &Options) ->
     let mut cmd = Command::new(core.host_path());
     cmd.arg(format!("--neutron-particle={}", particle.id))
         .arg(format!("--neutron-profile={}", profile.display()))
+        .arg(format!("--neutron-name={}", particle.name))
         .arg(format!("--neutron-content={}", particle.content.display()));
     for origin in &particle.allow_origins {
         cmd.arg(format!("--neutron-allow-origin={origin}"));
