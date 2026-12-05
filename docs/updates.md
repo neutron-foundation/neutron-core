@@ -150,9 +150,27 @@ While a particle runs, the launcher holds a lease on its engine core and its run
 
 Removal uses `Store::remove`. A core in the per-machine store that the caller cannot remove (no administrator rights) is reported as failed rather than aborting the collection.
 
+## The `neutron update` command
+
+```sh
+NEUTRON_UPDATE_URL=https://releases.example/channels \
+NEUTRON_UPDATE_KEYS=<hex public key>[,<hex public key>...] \
+neutron update [--channel stable] [--root DIR] [--dry-run]
+```
+
+One pass, in order:
+
+1. Fetch and verify `<URL>/<channel>.json` and its `.sig`, then do the same for every other channel an installed core came from (`channels_in_use`).
+2. For each manifest: add its revocations to `revoked.json`, print installed insecure cores with their advisory, then plan and apply installs and rollbacks into `--root` (default: the first store root).
+3. Collect garbage with the chosen channel's manifest. It is skipped when that manifest could not be fetched; a core in use by a running particle is reported and retried next time.
+
+State (`machine-id`, `<channel>.state.json`, and the download work directory) lives in `<root>/.neutron-update`, so the per-machine store's state is as protected as its cores. `--dry-run` fetches and verifies but changes nothing. Every failed step is printed and the command exits with 1; later steps still run. `NEUTRON_UPDATE_ALLOW_FILE=1` allows `file://` URLs for local mirrors and tests.
+
+`neutron run` records each particle's engine and runtime cores with `record_use`, which is what garbage collection reads.
+
 ## Known gaps
 
 - Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
 - Particle installs keep no rollback copy, and refuse nothing older than the installed version.
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
-- Nothing in the `neutron` CLI calls this crate yet.
+- There is no official release server or signing key; `neutron update` takes both from the environment, and nothing runs it on a schedule.

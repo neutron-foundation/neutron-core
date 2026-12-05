@@ -6,8 +6,10 @@
 //!   neutron cores remove <engine>-<version>
 //!   neutron resolve <particle dir>
 //!   neutron build <particle dir> [--out DIR]
+//!   neutron update [--channel NAME] [--root DIR] [--dry-run]
 
 mod build;
+mod update;
 
 use neutron_launcher::{particle::Particle, resolve_core, resolve_runtime, run, Options};
 use neutron_manager::Store;
@@ -45,6 +47,14 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             if std::env::var_os("NEUTRON_NO_SANDBOX").is_some() {
                 options.host_args.push("--no-sandbox".into());
             }
+            // Garbage collection keeps cores particles used recently. A
+            // failure to record it must not stop the particle from starting.
+            let data = neutron_launcher::particle::data_dir();
+            for c in [Some(&core), runtime.as_ref()].into_iter().flatten() {
+                if let Err(e) = neutron_update::record_use(&data, &particle.id, &c.info, neutron_update::unix_now()) {
+                    eprintln!("neutron: recording core use: {e}");
+                }
+            }
             run(&particle, &core, runtime.as_ref(), &options)
         }
         ["build", dir, rest @ ..] => {
@@ -55,6 +65,23 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             };
             println!("{}", build::build(&PathBuf::from(dir), &out)?.display());
             Ok(0)
+        }
+        ["update", rest @ ..] => {
+            let mut options = update::Options {
+                channel: "stable".into(),
+                root: store.roots.first().cloned().ok_or("no core root")?,
+                dry_run: false,
+            };
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match *a {
+                    "--channel" => options.channel = it.next().ok_or("--channel needs a value")?.to_string(),
+                    "--root" => options.root = PathBuf::from(it.next().ok_or("--root needs a value")?),
+                    "--dry-run" => options.dry_run = true,
+                    other => return Err(format!("unknown option {other}")),
+                }
+            }
+            update::update(&store, &neutron_launcher::particle::data_dir(), &options)
         }
         ["resolve", dir] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
@@ -87,6 +114,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             store.remove(&core).map_err(|e| e.to_string())?;
             Ok(0)
         }
-        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version>".into()),
+        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run]".into()),
     }
 }

@@ -1,0 +1,165 @@
+//! Runs `neutron update` against a signed channel served from local files.
+
+use neutron_update::{current_platform, sign_manifest, unix_now, SecretKey};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    dir: PathBuf,
+    key: SecretKey,
+}
+
+impl Env {
+    fn new() -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        for d in ["cores", "data", "server"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        Env { _tmp: tmp, dir, key: SecretKey::generate() }
+    }
+
+    fn neutron(&self, args: &[&str], keys: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_neutron"))
+            .args(args)
+            .env("NEUTRON_CORES", self.dir.join("cores"))
+            .env("NEUTRON_DATA", self.dir.join("data"))
+            .env("NEUTRON_UPDATE_URL", file_url(&self.dir.join("server")))
+            .env("NEUTRON_UPDATE_KEYS", keys)
+            .env("NEUTRON_UPDATE_ALLOW_FILE", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn update(&self, args: &[&str]) -> Output {
+        let mut all = vec!["update"];
+        all.extend_from_slice(args);
+        self.neutron(&all, &self.key.public().to_hex())
+    }
+
+    /// Writes a core archive for `version` to the server and returns its
+    /// manifest entry.
+    fn core_release(&self, version: &str, insecure: bool) -> Value {
+        let name = format!("chromium-{version}.tar.gz");
+        let bytes = core_archive(version);
+        fs::write(self.dir.join("server").join(&name), &bytes).unwrap();
+        let mut r = json!({
+            "engine": "chromium",
+            "version": version,
+            "archives": { current_platform(): {
+                "url": file_url(&self.dir.join("server").join(&name)),
+                "sha256": hex::encode(Sha256::digest(&bytes)),
+                "size": bytes.len(),
+            } },
+        });
+        if insecure {
+            r["insecure"] = true.into();
+            r["advisory"] = "CVE-2026-0001".into();
+        }
+        r
+    }
+
+    fn publish(&self, serial: u64, cores: Vec<Value>) {
+        let now = unix_now();
+        let m = json!({ "format": 1, "channel": "stable", "serial": serial, "issued": now - 60, "expires": now + 7 * 86_400, "cores": cores });
+        let bytes = serde_json::to_vec_pretty(&m).unwrap();
+        fs::write(self.dir.join("server/stable.json"), &bytes).unwrap();
+        fs::write(self.dir.join("server/stable.json.sig"), sign_manifest(&bytes, &[&self.key])).unwrap();
+    }
+
+    fn installed(&self) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(self.dir.join("cores"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("chromium-"))
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+fn file_url(p: &Path) -> String {
+    format!("file:///{}", p.display().to_string().replace('\\', "/").trim_start_matches('/'))
+}
+
+fn core_archive(version: &str) -> Vec<u8> {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let core_json = json!({ "engine": "chromium", "version": version, "host": "host" }).to_string();
+    for (name, data, mode) in [("core.json", core_json.as_bytes(), 0o644), ("host", b"#!/bin/sh\n".as_slice(), 0o755)] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(mode);
+        h.set_cksum();
+        tar.append_data(&mut h, name, data).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+#[test]
+fn installs_updates_and_rolls_back_revoked_cores() {
+    let env = Env::new();
+    // A core installed by hand, before any update.
+    let src = env.dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("core.json"), json!({ "engine": "chromium", "version": "156.0.1.1", "host": "host" }).to_string()).unwrap();
+    fs::write(src.join("host"), "x").unwrap();
+    let out = env.neutron(&["cores", "install", src.to_str().unwrap()], "");
+    assert!(out.status.success(), "{}", text(&out));
+
+    // A patch release in the same major is installed; the old one stays as
+    // the rollback copy.
+    let patch = env.core_release("156.0.2.1", false);
+    env.publish(1, vec![patch.clone()]);
+    let dry = env.update(&["--dry-run"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    assert!(text(&dry).contains("would install chromium-156.0.2.1"), "{}", text(&dry));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+    let out = env.update(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1", "chromium-156.0.2.1"]);
+
+    // An untrusted key changes nothing and fails.
+    let other = SecretKey::generate().public().to_hex();
+    let out = env.neutron(&["update"], &other);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("not signed by a trusted key"), "{}", text(&out));
+
+    // The patch is revoked: it is removed, and the revocation is recorded
+    // for the launcher.
+    let mut revoked = patch;
+    revoked["insecure"] = true.into();
+    revoked["advisory"] = "CVE-2026-0001".into();
+    env.publish(2, vec![revoked]);
+    let out = env.update(&[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("insecure chromium-156.0.2.1: CVE-2026-0001"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+    let list: Vec<String> = serde_json::from_slice(&fs::read(env.dir.join("cores/revoked.json")).unwrap()).unwrap();
+    assert_eq!(list, ["chromium-156.0.2.1"]);
+
+    // A replayed older manifest is refused.
+    env.publish(1, vec![env.core_release("156.0.2.1", false)]);
+    let out = env.update(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+}
+
+#[test]
+fn needs_a_server_and_keys() {
+    let out = Command::new(env!("CARGO_BIN_EXE_neutron"))
+        .arg("update")
+        .env_remove("NEUTRON_UPDATE_URL")
+        .env("NEUTRON_CORES", std::env::temp_dir().join("neutron-cli-test-none"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("NEUTRON_UPDATE_URL is not set"), "{}", text(&out));
+}
