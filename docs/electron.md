@@ -1,0 +1,148 @@
+# Porting an Electron app
+
+`sdk/electron` is a compatibility layer that lets an Electron app's main-process code run as a Neutron particle backend with few changes. It covers the most used part of Electron's API on top of `@neutron/api` (`docs/backend-api.md`). Anything it does not cover throws an error saying so; it never silently does nothing.
+
+| File | What it is |
+| --- | --- |
+| `sdk/electron/index.cjs` | The main-process `electron` module. The Node runtime core preloads `sdk/js/register.mjs`, which maps `require('electron')` and `import ... from 'electron'` to this file, so nothing needs installing. |
+| `sdk/electron/renderer.js` | A plain script for pages: `ipcRenderer` and `contextBridge` over `window.neutron`. |
+| `sdk/electron/rebuild.mjs` | Rebuilds native Node modules for the runtime core, like `electron-rebuild`. |
+
+## 1. Manifest
+
+Add a `particle.json` next to `main.js`, and move the files your windows load into the content directory (`app/` by default, or set `"content"`). That directory is served as `particle://app/`.
+
+```json
+{
+  "id": "com.example.chat",
+  "name": "Chat",
+  "version": "1.4.0",
+  "engine": { "chromium": "^156" },
+  "requires": ["ipc", "dialog"],
+  "allowOrigins": ["https://chat.example.com"],
+  "backend": { "runtime": "node@^26", "entry": "main.js" }
+}
+```
+
+`name` and `version` are what `app.getName()` and `app.getVersion()` return; `package.json` is not read. List in `allowOrigins` every remote origin your windows load that needs IPC (the page bridge only exists on `particle://app` and those origins). Remove `electron` from your dependencies.
+
+## 2. `main.js`
+
+Most code runs unchanged. The usual edits:
+
+- `win.loadFile('index.html')` loads `particle://app/index.html`. Relative paths are relative to the content directory; absolute paths (`path.join(__dirname, 'app', 'index.html')`) must be inside it. `loadURL('file://...')` is mapped the same way; `loadURL('https://...')` loads as is.
+- Remove `webPreferences.preload`, `nodeIntegration: true`, `contextIsolation: false`, `sandbox: false`, and `webSecurity: false`; they throw (see "Security differences"). `contextIsolation: true`, `nodeIntegration: false`, and `sandbox: true` are accepted, since that is how Neutron pages always are. Other `webPreferences` and other `BrowserWindow` options are ignored with a one-time warning on stderr.
+- Create windows after `app.whenReady()` (or in `app.on('ready')`), as in Electron; earlier throws.
+- The native window is created by the first `loadURL` or `loadFile`, because the core protocol creates a window together with its URL. Calls before that are remembered (`setTitle`) or applied at creation (`focus`, `show`).
+- `clipboard.readText()` returns a `Promise<string>`, not a string: write `await clipboard.readText()`.
+- Code that used Node in pages (`fs`, `child_process`) moves into `main.js` behind an `ipcMain.handle` channel.
+- Replace unsupported modules (`Menu`, `Tray`, `Notification`, ...) or guard them; requiring `electron` and destructuring them works, using them throws.
+- `console.log` in the backend goes to stderr, because stdout carries the protocol.
+
+## 3. Renderer
+
+Pages have no Node and no `require('electron')`. Copy `sdk/electron/renderer.js` into the content directory and load it first; it defines `window.neutronElectron = { ipcRenderer, contextBridge }`. Then load what used to be your preload script as an ordinary page script:
+
+```html
+<script src="neutron-electron.js"></script>   <!-- copy of sdk/electron/renderer.js -->
+<script src="preload.js"></script>
+<script src="renderer.js"></script>
+```
+
+```js
+// preload.js: was `const { contextBridge, ipcRenderer } = require('electron')`
+const { contextBridge, ipcRenderer } = window.neutronElectron
+contextBridge.exposeInMainWorld('api', {
+  add: (a, b) => ipcRenderer.invoke('add', a, b),
+  onPush: (cb) => ipcRenderer.on('push', (_event, value) => cb(value)),
+})
+```
+
+Pages can also call `window.neutron` directly; see "Wire encoding".
+
+## Preload scripts
+
+`webPreferences.preload` throws. A Neutron page has no preload world: no separate JavaScript context that runs before the page with privileges the page lacks, and no Node.js. The page bridge `window.neutron` is the only privileged surface, and it is injected by the core host for allowed origins.
+
+Supporting a "restricted preload" would mean injecting the file into the main world with `webview.executeScript` once the page has loaded. That runs after the page's own scripts, so `window.api` would not exist when the page first needs it, and it would give the preload no more isolation than a page script. It would look like Electron's preload while behaving differently in both timing and security, which is worse than a clear error. Loading the preload's `contextBridge` code as the first page script, as shown above, keeps its exact behavior (the API exists before the page's scripts run) and is honest about what it is.
+
+## Wire encoding for IPC
+
+Electron's `invoke` and `send` take any number of arguments; Neutron's take one payload. The shim's encoding, used in both directions:
+
+- The payload is the JSON array of the Electron arguments: `ipcRenderer.invoke('add', 2, 3)` sends `neutron.invoke('add', [2, 3])`, and `ipcMain.handle('add', (event, a, b) => a + b)` receives `a = 2`, `b = 3`. The handler's return value is the result as is.
+- `win.webContents.send('push', 'a', 2)` and `event.reply` send `ipc.send` with payload `['a', 2]`; `ipcRenderer.on('push', (event, x, y) => ...)` receives `x = 'a'`, `y = 2`.
+- When unpacking, a payload that is not an array is one argument and `null` is none, so pages and backends that use `window.neutron` or `@neutron/api` directly still interoperate (a single array argument must therefore be wrapped: `invoke('x', [list])`).
+- Arguments must be JSON-serializable; `Date`, `Map`, `Buffer`, and typed arrays do not survive as they do with Electron's structured clone.
+
+## Supported API
+
+| API | Notes |
+| --- | --- |
+| `app.whenReady()`, `app.isReady()`, `app.on('ready')` | After the launcher's `app.ready`. |
+| `app.on('window-all-closed')` | When the last window closes. Without a listener the app quits, as in Electron on Windows and Linux. |
+| `app.on('before-quit' \| 'will-quit')` | Emitted by `app.quit()` (also the default quit above), `preventDefault()` cancels. Not emitted when the launcher quits on its own. |
+| `app.on('quit')` | When the launcher ends the backend's stdin, just before exit. |
+| `app.quit()`, `app.exit(code)` | |
+| `app.getName()`, `app.name`, `app.getVersion()` | From the manifest, via `app.ready`; after ready only. |
+| `app.getPath(name)` | `'userData'` and `'sessionData'` are `dataDir` from `app.ready` (after ready only); `'temp'`, `'home'`. Other names throw. |
+| `app.getAppPath()` | The particle directory. |
+| `app.requestSingleInstanceLock()`, `hasSingleInstanceLock()`, `releaseSingleInstanceLock()` | Stubs: always `true`. The launcher decides how many instances run; `'second-instance'` never fires. |
+| `new BrowserWindow({ width, height, title, show, webPreferences })` | `show: false` creates a hidden window, but `show()` on it then throws (the protocol has no `window.show`). |
+| `win.loadURL(url)`, `win.loadFile(path, { query, search, hash })` | Resolve on `did-finish-load`. |
+| `win.close()`, `win.destroy()`, `win.focus()`, `win.show()`, `win.isDestroyed()` | `close` emits a preventable `'close'`. |
+| `win.setTitle(t)`, `win.getTitle()` | `getTitle` returns the last title set from the backend, or the app name; Neutron cannot read the page's `<title>`. |
+| `win.on('close' \| 'closed' \| 'ready-to-show')` | `'close'` after the user closed the window cannot be prevented. |
+| `win.id`, `BrowserWindow.getAllWindows()`, `fromId(id)`, `fromWebContents(wc)` | |
+| `win.webContents.send(channel, ...args)` | |
+| `win.webContents.executeJavaScript(code)` | Resolves with the JSON value of the code's completion (awaited if a promise), rejects with its error. Needs `window.neutron` on the page, so it only resolves on allowed origins. |
+| `webContents.on('did-finish-load' \| 'destroyed')`, `getURL()`, `loadURL`, `loadFile`, `isDestroyed()`, `id` | |
+| `ipcMain.handle`, `handleOnce`, `removeHandler` | A thrown error rejects the page's promise with its message. |
+| `ipcMain.on`, `once`, `addListener`, `removeListener`, `off`, `removeAllListeners` | The event has `sender` (the window's `webContents`, with `send`), `reply(channel, ...args)`, `senderFrame.origin`, `senderFrame.url`. |
+| `dialog.showOpenDialog([win], { title, properties })` | Returns `{ canceled, filePaths }`. `properties`: `openFile`, `openDirectory`, `multiSelections`; others and other options are ignored with a warning. Without `win`, uses the first open window. |
+| `shell.openExternal(url)` | `https:`, `http:`, and `mailto:` only; others reject (`denied`). |
+| `clipboard.readText()`, `clipboard.writeText(text)` | Asynchronous (return promises). |
+| Renderer: `ipcRenderer.invoke`, `send`, `on`, `once`, `addListener`, `off`, `removeListener`, `removeAllListeners` | `window.neutronElectron.ipcRenderer`. Listeners get `(event, ...args)`; `event.sender` is `ipcRenderer`. |
+| Renderer: `contextBridge.exposeInMainWorld(name, api)` | Defines a read-only `window[name]`; throws if it exists. |
+
+## Not supported yet
+
+These throw an `Error` whose message names the API and says Neutron does not support it yet (`code: 'ERR_NEUTRON_UNSUPPORTED'`). Requiring and destructuring them works; any use throws.
+
+- Modules: `autoUpdater`, `BaseWindow`, `BrowserView`, `contentTracing`, `crashReporter`, `desktopCapturer`, `globalShortcut`, `inAppPurchase`, `Menu`, `MenuItem`, `MessageChannelMain`, `nativeImage`, `nativeTheme`, `net`, `netLog`, `Notification`, `powerMonitor`, `powerSaveBlocker`, `protocol`, `pushNotifications`, `safeStorage`, `screen`, `session`, `ShareMenu`, `systemPreferences`, `TouchBar`, `Tray`, `utilityProcess`, `View`, the `webContents` module (use `win.webContents`), `WebContentsView`, `webFrameMain`.
+- Renderer modules in the backend: `contextBridge`, `ipcRenderer`, `webFrame`, `webUtils`.
+- Every member of `app`, `BrowserWindow`, `webContents`, `ipcMain`, `dialog`, `shell`, and `clipboard` not in the table above, for example `app.dock`, `app.setBadgeCount`, `app.getPath('documents')`, `win.maximize`, `win.setBounds`, `win.webContents.openDevTools`, `dialog.showSaveDialog`, `dialog.showMessageBox`, `shell.openPath`, `clipboard.readImage`.
+- `loadURL` options (`userAgent`, `extraHeaders`, `postData`, ...), and `show()` on a window created with `show: false`.
+- Renderer: `ipcRenderer.sendSync`, `sendToHost`, `postMessage`, `contextBridge.exposeInIsolatedWorld`.
+- Always refused, not "yet": `webPreferences.preload`, `nodeIntegration`, `nodeIntegrationInWorker`, `nodeIntegrationInSubFrames: true`, `contextIsolation: false`, `sandbox: false`, `webSecurity: false`, `allowRunningInsecureContent: true`, `enableRemoteModule: true`.
+
+Event listeners are the exception: registering one for an event Neutron never emits (`app.on('activate')`, `win.on('resize')`) warns once on stderr instead of throwing, because apps register platform events unconditionally and throwing would stop them from starting. Those listeners never run.
+
+## Security differences from Electron
+
+- **Pages never get Node.js.** There is no `nodeIntegration`, no preload with Node, and no `remote`; the options that would enable them throw instead of being ignored, so a port cannot quietly ship a weaker configuration than it asked for. All privileged code runs in the backend.
+- **No isolated world.** `contextBridge.exposeInMainWorld` just defines a property on `window`. Electron's context isolation keeps the page from reaching the preload's `ipcRenderer`; in Neutron the page already has `window.neutron`, so every script on the page (including third-party scripts and anything injected through XSS) can call every IPC channel. Treat every `ipcMain` handler as reachable by the page: validate arguments and do not expose generic "run this"/"read any file" channels.
+- **The bridge exists only on allowed origins.** `window.neutron` (and so everything in `renderer.js`) is present on `particle://app` and on the manifest's `allowOrigins`, and the core host rejects bridge calls from other origins even if forged. A window navigated to any other site has no IPC at all. This is an origin check, not a sandbox boundary: content you allow is fully trusted with IPC. Check `event.senderFrame.origin` in handlers that only your own pages should use.
+- **Content is served from `particle://app/`, not `file://`.** Pages cannot read arbitrary local files, and paths escaping the content directory (including through symlinks) return 404.
+- **`shell.openExternal` is restricted** to `https:`, `http:`, and `mailto:` URLs by the launcher.
+- **Profiles are per particle.** Each particle has its own engine profile and data directory; engine binaries are shared, running engine processes are not.
+
+## Native modules
+
+Native addons must be built for the runtime core's Node version, not the developer's Node or Electron's. In the particle directory, after `npm install`:
+
+```sh
+node <neutron>/sdk/electron/rebuild.mjs --core <runtime core dir>   # --dry-run to only print the command
+```
+
+`<runtime core dir>` is the directory `packaging/node-core.sh` prints, or the installed core; it holds `core.json` with the Node version. The script runs
+
+```sh
+npm rebuild --runtime=node --target=<core version> --arch=<arch> --disturl=https://nodejs.org/dist [--nodedir=<core>]
+```
+
+with the core's `bin` directory first on `PATH`, so install scripts that spawn `node` (node-gyp, prebuild-install, node-gyp-build) build for, and check against, the core's ABI. `--nodedir` is passed when the core includes Node's headers (`include/node/node.h`); otherwise node-gyp downloads the headers for that exact version. Arguments after `--` go to `npm rebuild` (for example `-- better-sqlite3` to rebuild one package). Because the backend runs on plain Node, modules with N-API prebuilds for that Node version need no rebuild.
+
+## Tests
+
+`node --test sdk/electron/test/` runs Electron-style backends (`test/fixtures`) under `node --import sdk/js/register.mjs` against a fake launcher (`test/launcher.mjs`) that plays the launcher side of `docs/backend-api.md`, and runs `renderer.js` against a fake `window.neutron`.

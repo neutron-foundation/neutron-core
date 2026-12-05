@@ -32,3 +32,7 @@ if (typeof Module.registerHooks === 'function') {
 		return resolve.call(this, request, ...rest)
 	}
 }
+
+// Load the SDK now so its stdout redirect is in place before the backend
+// prints anything; otherwise early output corrupts the protocol stream.
+await import('./index.mjs')
