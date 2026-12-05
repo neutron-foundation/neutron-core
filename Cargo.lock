@@ -566,6 +566,7 @@ name = "neutron-launcher"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "libc",
  "neutron-manager",
  "neutron-protocol",
  "notify-rust",
