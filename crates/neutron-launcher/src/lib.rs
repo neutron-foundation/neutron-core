@@ -493,22 +493,61 @@ fn wait_or_kill(child: &mut Child, grace: Duration) -> std::io::Result<std::proc
     child.wait()
 }
 
-fn open_external(url: &str) -> Result<Value, Value> {
+/// Checks a URL for shell.openExternal. The SDK sends `new URL(url).href`, so
+/// a valid URL here is already percent-encoded: only printable ASCII without
+/// spaces, quotes, or angle brackets. That also means no OS quoting can
+/// change it on the way to the opener.
+fn external_url_ok(url: &str) -> bool {
+    let printable = url.bytes().all(|b| b.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&b));
+    if !printable || url.len() > 8192 {
+        return false;
+    }
     let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
-        return Err(protocol::error("denied", "only http, https, and mailto URLs open externally"));
+    for prefix in ["https://", "http://"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            // A host is required, and it must not hide userinfo tricks.
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            return !authority.is_empty() && !authority.contains('@');
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        // Only the RFC 6068 fields a mail client fills in; no attach= or
+        // other client-specific parameters.
+        let query = rest.split_once('?').map(|(_, q)| q).unwrap_or("");
+        return query.is_empty()
+            || query.split('&').all(|field| {
+                let name = field.split('=').next().unwrap_or("");
+                matches!(name, "to" | "cc" | "bcc" | "subject" | "body")
+            });
+    }
+    false
+}
+
+fn open_external(url: &str) -> Result<Value, Value> {
+    if !external_url_ok(url) {
+        return Err(protocol::error(
+            "denied",
+            "only well-formed http, https, and mailto URLs open externally",
+        ));
     }
     // Pass the URL as one argument; no shell is involved.
     let mut cmd = if cfg!(target_os = "macos") {
         Command::new("open")
     } else if cfg!(windows) {
-        let mut c = Command::new("rundll32");
-        c.arg("url.dll,FileProtocolHandler");
-        c
+        Command::new("rundll32")
     } else {
         Command::new("xdg-open")
     };
-    cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        // rundll32 hands its raw command-line tail to the handler, so add the
+        // URL verbatim instead of with C runtime quoting.
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg("url.dll,FileProtocolHandler").raw_arg(url);
+    }
+    #[cfg(not(windows))]
+    cmd.arg(url);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.spawn() {
         Ok(mut child) => {
             thread::spawn(move || child.wait());
@@ -535,4 +574,37 @@ fn notify(app_name: &str, params: &Value) -> Result<Value, Value> {
 fn clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Result<T, Value> {
     let mut c = arboard::Clipboard::new().map_err(|e| protocol::error("unsupported", e.to_string()))?;
     f(&mut c).map_err(|e| protocol::error("internal", e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_url_ok;
+
+    #[test]
+    fn external_urls() {
+        for ok in [
+            "https://example.com",
+            "https://example.com/a%20b?q=%22x%22#top",
+            "HTTP://example.com:8080/",
+            "mailto:a@example.com",
+            "mailto:a@example.com?subject=Hi&body=Hello%20there",
+        ] {
+            assert!(external_url_ok(ok), "{ok}");
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https:example.com",
+            "https://",
+            "https://a b.com",
+            "https://example.com/\"onload",
+            "https://user@evil.com",
+            "mailto:a@example.com?attach=/etc/passwd",
+            "mailto:a@example.com?subject=x&attach=y",
+            "https://\u{e9}xample.com",
+            "https://example.com/\n",
+        ] {
+            assert!(!external_url_ok(bad), "{bad}");
+        }
+    }
 }
