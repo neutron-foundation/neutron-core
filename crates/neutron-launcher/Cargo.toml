@@ -12,3 +12,4 @@ neutron-protocol.workspace = true
 neutron-manager.workspace = true
 semver.workspace = true
 arboard = { version = "3", default-features = false }
+notify-rust = "4"

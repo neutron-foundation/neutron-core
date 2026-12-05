@@ -1,7 +1,6 @@
 // Preloaded by the Node runtime core (`node --import <this file> main.js`)
 // so a backend can import '@neutron/api', and the Electron shim as
 // 'electron', without installing them. Works for import and require.
-import { register } from 'node:module'
 import Module from 'node:module'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -10,14 +9,26 @@ const builtins = {
 	'@neutron/api': new URL('./index.mjs', import.meta.url),
 	electron: new URL('../electron/index.cjs', import.meta.url),
 }
-const available = Object.fromEntries(Object.entries(builtins).filter(([, url]) => existsSync(fileURLToPath(url))).map(([k, url]) => [k, url.href]))
+const available = Object.fromEntries(
+	Object.entries(builtins)
+		.filter(([, url]) => existsSync(fileURLToPath(url)))
+		.map(([name, url]) => [name, url.href]),
+)
 
-register('./hooks.mjs', import.meta.url, { data: available })
-
-// require() does not go through the hooks above for bare names in every
-// Node version, so map them for CommonJS too.
-const resolve = Module._resolveFilename
-Module._resolveFilename = function (request, ...rest) {
-	if (Object.hasOwn(available, request)) return fileURLToPath(available[request])
-	return resolve.call(this, request, ...rest)
+if (typeof Module.registerHooks === 'function') {
+	// Node 22.15 and later: synchronous hooks that cover import and require.
+	Module.registerHooks({
+		resolve(specifier, context, next) {
+			if (Object.hasOwn(available, specifier)) return { url: available[specifier], shortCircuit: true }
+			return next(specifier, context)
+		},
+	})
+} else {
+	Module.register('./hooks.mjs', import.meta.url, { data: available })
+	// Older hooks do not see require(); map bare names for CommonJS too.
+	const resolve = Module._resolveFilename
+	Module._resolveFilename = function (request, ...rest) {
+		if (Object.hasOwn(available, request)) return fileURLToPath(available[request])
+		return resolve.call(this, request, ...rest)
+	}
 }
