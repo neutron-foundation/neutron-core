@@ -31,7 +31,7 @@ The controller passes per-particle settings on the command line, because some mu
 | --- | --- |
 | `--neutron-particle=<id>` | Particle ID, such as `com.example.chat`. Used for the window class (Linux), AppUserModelID (Windows), and profile. |
 | `--neutron-profile=<dir>` | The particle's own user-data directory. Required. |
-| `--neutron-name=<name>` | The particle's display name, such as `Chat`. Optional. The macOS host names its process after it, which titles the application menu, and uses it in role labels. |
+| `--neutron-name=<name>` | The particle's display name, such as `Chat`. Optional. Used in application menu role labels. |
 | `--neutron-content=<dir>` | Directory served as `particle://app/`. Optional. |
 | `--neutron-allow-origin=<origin>` | Extra origin that gets the page bridge, such as `https://app.example.com`. Repeatable. `particle://app` always gets it. |
 | `--neutron-debug-port=<port>` | Remote debugging port, for tests and dev mode. Optional. |
@@ -103,7 +103,7 @@ Normal and checkbox items may have an `accelerator`, a key combination such as `
 
 ### Application menu
 
-The particle's menu bar. Every top-level item is a submenu; on macOS the first is the application menu, shown under the app's name. Until a controller sets one, the host shows a default menu with Quit and the standard Edit commands, so copy and paste keys work; an empty array leaves only an application menu with Quit. On macOS the menu belongs to the app and shows whenever one of its windows is focused.
+The particle's menu bar. Every top-level item is a submenu; on macOS the first is the application menu, which the menu bar titles with the name of the host's executable (`neutron-wkwebview-host`) until particles get their own app bundles. Until a controller sets one, the host shows a default menu with Quit and the standard Edit commands, so copy and paste keys work; an empty array leaves only an application menu with Quit. On macOS the menu belongs to the app and shows whenever one of its windows is focused.
 
 A role item is carried out by the host and never reported. Each has a default label and accelerator, which `label` and `accelerator` replace:
 

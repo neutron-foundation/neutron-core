@@ -170,7 +170,7 @@ async function appMenuChecks(windowId) {
 	report((await setMenu([])).result !== undefined, 'an empty application menu is accepted')
 	const empty = shape((await read()) ?? [])
 	report(
-		process.platform !== 'darwin' || (empty.length === 1 && empty[0][5].some((i) => i[0] === 'Quit')),
+		process.platform !== 'darwin' || (empty.length === 1 && empty[0][5].some((i) => /^Quit/.test(i[0]))),
 		'an empty application menu keeps Quit on macOS',
 		JSON.stringify(empty),
 	)

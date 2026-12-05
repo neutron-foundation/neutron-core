@@ -845,9 +845,6 @@ MainActor.assumeIsolated {
   let channel = Channel()
   try? FileManager.default.createDirectory(atPath: settings.profile, withIntermediateDirectories: true)
 
-  // The menu bar titles the application menu with the process name, so set
-  // it before AppKit registers the app.
-  if !settings.name.isEmpty { ProcessInfo.processInfo.processName = settings.name }
   let app = NSApplication.shared
   app.setActivationPolicy(.regular)
   let host = Host(settings: settings, channel: channel)
