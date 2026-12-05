@@ -33,7 +33,7 @@ jobs:
       - name: Install build and display tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake ninja-build xvfb xauth x11-utils xdotool \
+          sudo apt-get install -y -qq cmake ninja-build xvfb xauth x11-utils xdotool libx11-dev \
             libnss3 libgbm1 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 \
             libasound2t64 libgtk-3-0t64 libcups2t64 libxshmfence1
       - name: Download CEF
@@ -45,7 +45,8 @@ jobs:
           cmake -G Ninja -S spikes/phase0/core-host -B build -DCEF_ROOT="$CEF_DIR"
           ninja -C build
           sudo mkdir -p /opt/neutron/cores && sudo chown "$USER" /opt/neutron/cores
-          echo "CORE=$(spikes/phase0/linux/install-core.sh "$CEF_DIR" build/neutron-core-host /opt/neutron/cores)" >> "$GITHUB_ENV"
+          core=$(spikes/phase0/linux/install-core.sh "$CEF_DIR" build/neutron-core-host /opt/neutron/cores)
+          echo "CORE=$core" >> "$GITHUB_ENV"
       - name: Two particles on one core
         run: |
           set -o pipefail
@@ -84,7 +85,8 @@ jobs:
           echo "CEF_DIR=$RUNNER_TEMP/cef_binary_${CEF_VERSION}_macosarm64_minimal" >> "$GITHUB_ENV"
       - name: Build the core and two particle apps
         run: |
-          echo "CORE=$(spikes/phase0/macos/build.sh "$CEF_DIR" "$RUNNER_TEMP/work" "$HOME/Library/Application Support/Neutron/cores" "$RUNNER_TEMP/particles" | tail -1)" >> "$GITHUB_ENV"
+          core=$(spikes/phase0/macos/build.sh "$CEF_DIR" "$RUNNER_TEMP/work" "$HOME/Library/Application Support/Neutron/cores" "$RUNNER_TEMP/particles" | tail -1)
+          echo "CORE=$core" >> "$GITHUB_ENV"
       - name: Two particles on one core
         run: |
           set -o pipefail
@@ -112,7 +114,8 @@ jobs:
       - name: Download CEF
         run: |
           curl -sSL -o "$RUNNER_TEMP/cef.tar.xz" "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION//+/%2B}_windows64_minimal.tar.xz"
-          tar xJf "$RUNNER_TEMP/cef.tar.xz" -C "$RUNNER_TEMP"
+          # Run tar from the folder: it reads "D:" in a path as a remote host.
+          (cd "$RUNNER_TEMP" && tar xJf cef.tar.xz)
           echo "CEF_DIR=$(cygpath -m "$RUNNER_TEMP")/cef_binary_${CEF_VERSION}_windows64_minimal" >> "$GITHUB_ENV"
       - name: Build core host and install the core
         run: |
