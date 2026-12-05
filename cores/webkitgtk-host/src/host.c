@@ -186,7 +186,12 @@ typedef struct {
   gint64 id;
   GtkWindow *window;
   WebKitWebView *view;
+  GtkWidget *menu_bar;                  // the application menu, above the page
+  GtkEventController *menu_shortcuts;   // its accelerators, or NULL
+  GSimpleActionGroup *menu_actions;     // its actions, held by the window
 } Window;
+
+static void attach_menu_bar(Window *w);
 
 static WebKitWebContext *web_context;
 static WebKitNetworkSession *network_session;
@@ -364,7 +369,14 @@ static Window *create_window(const char *url, const char *title, int width, int 
   w->window = GTK_WINDOW(gtk_window_new());
   gtk_window_set_title(w->window, title);
   gtk_window_set_default_size(w->window, width, height);
-  gtk_window_set_child(w->window, GTK_WIDGET(w->view));
+  // The menu bar row (hidden without an application menu), then the page.
+  GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  w->menu_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_box_append(GTK_BOX(column), w->menu_bar);
+  gtk_widget_set_vexpand(GTK_WIDGET(w->view), TRUE);
+  gtk_box_append(GTK_BOX(column), GTK_WIDGET(w->view));
+  gtk_window_set_child(w->window, column);
+  attach_menu_bar(w);
   g_signal_connect(w->window, "destroy", G_CALLBACK(on_window_destroy), w);
   g_hash_table_insert(windows, g_memdup2(&w->id, sizeof w->id), w);
 
@@ -372,6 +384,527 @@ static Window *create_window(const char *url, const char *title, int width, int 
   if (show)
     gtk_window_present(w->window);
   return w;
+}
+
+// ---------------------------------------------------------------------------
+// menu.setApplicationMenu: a row of menu buttons at the top of every window,
+// one per top-level submenu, with shortcuts for the items' accelerators. The
+// menu is host-wide; each window has its own actions ("appmenu.c<n>"), so a
+// click reports the window it came from.
+
+enum { ITEM_SEPARATOR, ITEM_NORMAL, ITEM_CHECKBOX, ITEM_SUBMENU, ITEM_ROLE };
+
+typedef struct AppItem {
+  int kind;
+  char *label, *id, *role;
+  gboolean enabled, checked;
+  gboolean has_accel;  // a key to show
+  gboolean bind;       // and to bind as a shortcut
+  guint keyval;
+  GdkModifierType mods;
+  char *key;           // the protocol's lowercase key name, for test.appMenu
+  GPtrArray *items;    // AppItem*, for submenus
+  int command;
+} AppItem;
+
+static GPtrArray *app_menu;       // AppItem*, the top-level submenus
+static GPtrArray *app_commands;   // command -> AppItem* (not owned)
+
+static void app_item_free(gpointer data) {
+  AppItem *item = data;
+  g_free(item->label);
+  g_free(item->id);
+  g_free(item->role);
+  g_free(item->key);
+  if (item->items)
+    g_ptr_array_unref(item->items);
+  g_free(item);
+}
+
+// Parses an accelerator such as "CmdOrCtrl+Shift+N" (docs/protocol.md).
+// FALSE when malformed. Cmd and Super bind no key here (*has_key FALSE).
+static gboolean parse_accelerator(const char *text, AppItem *item, gboolean *has_key) {
+  char *copy = g_strdup(text);
+  gboolean plus_key = g_str_has_suffix(copy, "++");
+  if (plus_key)
+    copy[strlen(copy) - 2] = 0;
+  char **parts = *copy ? g_strsplit(copy, "+", -1) : g_new0(char *, 1);
+  guint n = g_strv_length(parts);
+  gboolean ok = FALSE;
+  GdkModifierType mods = 0;
+  *has_key = TRUE;
+  const char *key_part = plus_key ? "+" : (n ? parts[n - 1] : "");
+  guint mod_count = plus_key ? n : (n ? n - 1 : 0);
+  for (guint i = 0; i < mod_count; i++) {
+    char *m = g_ascii_strdown(parts[i], -1);
+    if (!strcmp(m, "cmdorctrl") || !strcmp(m, "commandorcontrol") || !strcmp(m, "ctrl") || !strcmp(m, "control"))
+      mods |= GDK_CONTROL_MASK;
+    else if (!strcmp(m, "alt") || !strcmp(m, "option"))
+      mods |= GDK_ALT_MASK;
+    else if (!strcmp(m, "shift"))
+      mods |= GDK_SHIFT_MASK;
+    else if (!strcmp(m, "cmd") || !strcmp(m, "command") || !strcmp(m, "super") || !strcmp(m, "meta"))
+      *has_key = FALSE;
+    else {
+      g_free(m);
+      goto out;
+    }
+    g_free(m);
+  }
+  if (!*key_part)
+    goto out;
+  char *key = g_ascii_strdown(key_part, -1);
+  static const struct { const char *name, *canonical; guint keyval; } named[] = {
+      {"enter", "enter", GDK_KEY_Return}, {"return", "enter", GDK_KEY_Return},
+      {"tab", "tab", GDK_KEY_Tab}, {"space", "space", GDK_KEY_space},
+      {"backspace", "backspace", GDK_KEY_BackSpace}, {"delete", "delete", GDK_KEY_Delete},
+      {"escape", "escape", GDK_KEY_Escape}, {"esc", "escape", GDK_KEY_Escape},
+      {"up", "up", GDK_KEY_Up}, {"down", "down", GDK_KEY_Down}, {"left", "left", GDK_KEY_Left},
+      {"right", "right", GDK_KEY_Right}, {"home", "home", GDK_KEY_Home}, {"end", "end", GDK_KEY_End},
+      {"pageup", "pageup", GDK_KEY_Page_Up}, {"pagedown", "pagedown", GDK_KEY_Page_Down},
+      {"plus", "plus", GDK_KEY_plus}, {"+", "plus", GDK_KEY_plus}};
+  guint keyval = 0;
+  const char *canonical = key;
+  for (size_t i = 0; i < G_N_ELEMENTS(named); i++)
+    if (!strcmp(key, named[i].name)) {
+      keyval = named[i].keyval;
+      canonical = named[i].canonical;
+    }
+  if (!keyval && key[0] == 'f' && key[1] && strspn(key + 1, "0123456789") == strlen(key + 1)) {
+    int f = atoi(key + 1);
+    if (f >= 1 && f <= 24)
+      keyval = GDK_KEY_F1 + f - 1;
+  } else if (!keyval && strlen(key) == 1 && g_ascii_isprint(key[0]) && key[0] != ' ') {
+    keyval = gdk_unicode_to_keyval((guint32)key[0]);
+  }
+  if (keyval) {
+    item->keyval = keyval;
+    item->mods = mods;
+    g_free(item->key);
+    item->key = g_strdup(canonical);
+    ok = TRUE;
+  }
+  g_free(key);
+out:
+  g_strfreev(parts);
+  g_free(copy);
+  return ok;
+}
+
+// Roles this host carries out. about, hide, hideOthers, and unhide are
+// macOS-only and leave their item out (label NULL). Editing roles show
+// their usual keys, which the page handles itself; the others bind them.
+static const struct {
+  const char *role, *label, *accelerator;
+  gboolean bind;
+} roles[] = {
+    {"about", NULL, NULL, FALSE}, {"hide", NULL, NULL, FALSE}, {"hideOthers", NULL, NULL, FALSE},
+    {"unhide", NULL, NULL, FALSE}, {"quit", "Quit", "Ctrl+Q", TRUE},
+    {"undo", "Undo", "Ctrl+Z", FALSE}, {"redo", "Redo", "Ctrl+Shift+Z", FALSE},
+    {"cut", "Cut", "Ctrl+X", FALSE}, {"copy", "Copy", "Ctrl+C", FALSE},
+    {"paste", "Paste", "Ctrl+V", FALSE},
+    {"pasteAndMatchStyle", "Paste and Match Style", "Ctrl+Shift+V", FALSE},
+    {"delete", "Delete", NULL, FALSE}, {"selectAll", "Select All", "Ctrl+A", FALSE},
+    {"minimize", "Minimize", "Ctrl+M", TRUE}, {"zoom", "Zoom", NULL, TRUE},
+    {"close", "Close Window", "Ctrl+W", TRUE}, {"front", "Bring All to Front", NULL, TRUE},
+    {"togglefullscreen", "Toggle Full Screen", "F11", TRUE},
+};
+
+static gboolean set_accel(AppItem *item, const char *text, char **error) {
+  gboolean has_key;
+  if (!parse_accelerator(text, item, &has_key)) {
+    *error = g_strdup_printf("bad accelerator \"%s\"", text);
+    return FALSE;
+  }
+  item->has_accel = has_key;
+  return TRUE;
+}
+
+// Drops separators left first, last, or doubled by left-out items.
+static void tidy_separators(GPtrArray *items) {
+  for (guint i = 0; i < items->len;) {
+    AppItem *item = g_ptr_array_index(items, i);
+    gboolean after = i == 0 || ((AppItem *)g_ptr_array_index(items, i - 1))->kind == ITEM_SEPARATOR;
+    if (item->kind == ITEM_SEPARATOR && (after || i == items->len - 1))
+      g_ptr_array_remove_index(items, i);
+    else
+      i++;
+  }
+  if (items->len && ((AppItem *)g_ptr_array_index(items, items->len - 1))->kind == ITEM_SEPARATOR)
+    g_ptr_array_remove_index(items, items->len - 1);
+}
+
+static GPtrArray *parse_app_items(JsonArray *list, int depth, int *count, char **error) {
+  if (depth > 4) {
+    *error = g_strdup("menus nest at most 4 deep");
+    return NULL;
+  }
+  GPtrArray *out = g_ptr_array_new_with_free_func(app_item_free);
+  for (guint i = 0; i < json_array_get_length(list); i++) {
+    if (++*count > 256) {
+      *error = g_strdup("a menu has at most 256 items");
+      goto fail;
+    }
+    JsonNode *node = json_array_get_element(list, i);
+    if (!JSON_NODE_HOLDS_OBJECT(node)) {
+      *error = g_strdup("menu items must be objects");
+      goto fail;
+    }
+    JsonObject *o = json_node_get_object(node);
+    JsonNode *type_node = json_object_get_member(o, "type");
+    const char *type = type_node && json_node_get_value_type(type_node) == G_TYPE_STRING ? json_node_get_string(type_node) : "normal";
+    AppItem *item = g_new0(AppItem, 1);
+    g_ptr_array_add(out, item);
+    if (!strcmp(type, "separator")) {
+      item->kind = ITEM_SEPARATOR;
+      continue;
+    }
+    JsonNode *enabled = json_object_get_member(o, "enabled");
+    item->enabled = !(enabled && json_node_get_value_type(enabled) == G_TYPE_BOOLEAN && !json_node_get_boolean(enabled));
+    JsonNode *label = json_object_get_member(o, "label");
+    gboolean has_label = label && json_node_get_value_type(label) == G_TYPE_STRING;
+    if (has_label)
+      item->label = g_strdup(json_node_get_string(label));
+    JsonNode *accel = json_object_get_member(o, "accelerator");
+    if (accel && json_node_get_value_type(accel) != G_TYPE_STRING) {
+      *error = g_strdup("bad accelerator");
+      goto fail;
+    }
+    const char *accel_text = accel ? json_node_get_string(accel) : NULL;
+    if (json_object_has_member(o, "role")) {
+      JsonNode *role = json_object_get_member(o, "role");
+      const char *name = json_node_get_value_type(role) == G_TYPE_STRING ? json_node_get_string(role) : "";
+      size_t r = 0;
+      while (r < G_N_ELEMENTS(roles) && strcmp(roles[r].role, name))
+        r++;
+      if (r == G_N_ELEMENTS(roles)) {
+        *error = g_strdup_printf("unknown menu role \"%s\"", name);
+        goto fail;
+      }
+      item->kind = ITEM_ROLE;
+      item->role = g_strdup(name);
+      if (!has_label && roles[r].label)
+        item->label = g_strdup(roles[r].label);
+      item->bind = roles[r].bind || accel_text;
+      const char *text = accel_text ? accel_text : roles[r].accelerator;
+      if (text && !set_accel(item, text, error))
+        goto fail;
+      if (!roles[r].label)  // macOS-only roles are left out
+        g_ptr_array_remove_index(out, out->len - 1);
+      continue;
+    }
+    if (!has_label) {
+      *error = g_strdup("menu item without a label");
+      goto fail;
+    }
+    if (json_object_has_member(o, "submenu")) {
+      JsonNode *sub = json_object_get_member(o, "submenu");
+      if (!JSON_NODE_HOLDS_ARRAY(sub)) {
+        *error = g_strdup("submenu must be an array");
+        goto fail;
+      }
+      item->kind = ITEM_SUBMENU;
+      item->items = parse_app_items(json_node_get_array(sub), depth + 1, count, error);
+      if (!item->items)
+        goto fail;
+      continue;
+    }
+    JsonNode *id = json_object_get_member(o, "id");
+    if (!id || json_node_get_value_type(id) != G_TYPE_STRING || !*json_node_get_string(id) || strlen(json_node_get_string(id)) > 128) {
+      *error = g_strdup_printf("menu item \"%s\" needs an id", item->label);
+      goto fail;
+    }
+    item->id = g_strdup(json_node_get_string(id));
+    if (!strcmp(type, "checkbox")) {
+      item->kind = ITEM_CHECKBOX;
+      JsonNode *checked = json_object_get_member(o, "checked");
+      item->checked = checked && json_node_get_value_type(checked) == G_TYPE_BOOLEAN && json_node_get_boolean(checked);
+    } else if (!strcmp(type, "normal")) {
+      item->kind = ITEM_NORMAL;
+    } else {
+      *error = g_strdup_printf("unknown menu item type \"%s\"", type);
+      goto fail;
+    }
+    item->bind = TRUE;
+    if (accel_text && !set_accel(item, accel_text, error))
+      goto fail;
+  }
+  tidy_separators(out);
+  return out;
+fail:
+  g_ptr_array_unref(out);
+  return NULL;
+}
+
+static void number_commands(GPtrArray *items) {
+  for (guint i = 0; items && i < items->len; i++) {
+    AppItem *item = g_ptr_array_index(items, i);
+    if (item->kind == ITEM_SEPARATOR)
+      continue;
+    item->command = (int)app_commands->len;
+    g_ptr_array_add(app_commands, item);
+    number_commands(item->items);
+  }
+}
+
+static Window *active_window(void) {
+  GHashTableIter it;
+  gpointer key, value;
+  g_hash_table_iter_init(&it, windows);
+  while (g_hash_table_iter_next(&it, &key, &value))
+    if (gtk_window_is_active(((Window *)value)->window))
+      return value;
+  return NULL;
+}
+
+static void run_role(Window *w, const char *role) {
+  if (!strcmp(role, "quit")) {
+    quit();
+    return;
+  }
+  if (!strcmp(role, "front")) {
+    GList *list = g_hash_table_get_values(windows);
+    for (GList *l = list; l; l = l->next)
+      gtk_window_present(((Window *)l->data)->window);
+    g_list_free(list);
+    return;
+  }
+  if (!w)
+    w = active_window();
+  if (!w)
+    return;
+  static const struct { const char *role, *command; } editing[] = {
+      {"undo", WEBKIT_EDITING_COMMAND_UNDO}, {"redo", WEBKIT_EDITING_COMMAND_REDO},
+      {"cut", WEBKIT_EDITING_COMMAND_CUT}, {"copy", WEBKIT_EDITING_COMMAND_COPY},
+      {"paste", WEBKIT_EDITING_COMMAND_PASTE},
+      {"pasteAndMatchStyle", WEBKIT_EDITING_COMMAND_PASTE_AS_PLAIN_TEXT},
+      {"delete", "Delete"}, {"selectAll", WEBKIT_EDITING_COMMAND_SELECT_ALL}};
+  for (size_t i = 0; i < G_N_ELEMENTS(editing); i++)
+    if (!strcmp(role, editing[i].role)) {
+      webkit_web_view_execute_editing_command(w->view, editing[i].command);
+      return;
+    }
+  if (!strcmp(role, "minimize"))
+    gtk_window_minimize(w->window);
+  else if (!strcmp(role, "zoom"))
+    gtk_window_is_maximized(w->window) ? gtk_window_unmaximize(w->window) : gtk_window_maximize(w->window);
+  else if (!strcmp(role, "close"))
+    gtk_window_close(w->window);
+  else if (!strcmp(role, "togglefullscreen"))
+    gtk_window_is_fullscreen(w->window) ? gtk_window_unfullscreen(w->window) : gtk_window_fullscreen(w->window);
+}
+
+static void set_checked_everywhere(AppItem *item) {
+  char name[32];
+  g_snprintf(name, sizeof name, "c%d", item->command);
+  GHashTableIter it;
+  gpointer key, value;
+  g_hash_table_iter_init(&it, windows);
+  while (g_hash_table_iter_next(&it, &key, &value)) {
+    GSimpleActionGroup *group = ((Window *)value)->menu_actions;
+    GAction *action = group ? g_action_map_lookup_action(G_ACTION_MAP(group), name) : NULL;
+    if (action)
+      g_simple_action_set_state(G_SIMPLE_ACTION(action), g_variant_new_boolean(item->checked));
+  }
+}
+
+static gboolean item_enabled(AppItem *item);
+
+// A click, a shortcut, or test.clickAppMenu. |w| is NULL when no window is
+// known; then the active window is the one reported.
+static void run_app_command(Window *w, int command) {
+  if (!app_commands || command < 0 || (guint)command >= app_commands->len)
+    return;
+  AppItem *item = g_ptr_array_index(app_commands, command);
+  if (!item_enabled(item) || item->kind == ITEM_SUBMENU)
+    return;
+  if (item->kind == ITEM_ROLE) {
+    run_role(w, item->role);
+    return;
+  }
+  JsonObject *params = json_object_new();
+  json_object_set_string_member(params, "id", item->id);
+  if (item->kind == ITEM_CHECKBOX) {
+    item->checked = !item->checked;
+    json_object_set_boolean_member(params, "checked", item->checked);
+    set_checked_everywhere(item);
+  }
+  if (!w)
+    w = active_window();
+  if (w)
+    json_object_set_int_member(params, "windowId", w->id);
+  channel_event("menu.clicked", params);
+}
+
+static void on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer data) {
+  (void)parameter;
+  run_app_command(data, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(action), "command")));
+}
+
+// An item is enabled when it and every submenu above it are; GTK cannot
+// disable a nested submenu, so its items are disabled instead.
+static GHashTable *disabled_by_parent;  // AppItem* set
+
+static gboolean item_enabled(AppItem *item) {
+  return item->enabled && !(disabled_by_parent && g_hash_table_contains(disabled_by_parent, item));
+}
+
+static void mark_disabled(GPtrArray *items, gboolean parent_disabled) {
+  for (guint i = 0; items && i < items->len; i++) {
+    AppItem *item = g_ptr_array_index(items, i);
+    if (parent_disabled)
+      g_hash_table_add(disabled_by_parent, item);
+    mark_disabled(item->items, parent_disabled || !item->enabled);
+  }
+}
+
+static GMenu *build_gmenu(GPtrArray *items, Window *w, GSimpleActionGroup *group, GtkShortcutController *shortcuts) {
+  GMenu *menu = g_menu_new();
+  GMenu *section = g_menu_new();
+  for (guint i = 0; i < items->len; i++) {
+    AppItem *item = g_ptr_array_index(items, i);
+    if (item->kind == ITEM_SEPARATOR) {
+      g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+      g_object_unref(section);
+      section = g_menu_new();
+      continue;
+    }
+    if (item->kind == ITEM_SUBMENU) {
+      GMenu *sub = build_gmenu(item->items, w, group, shortcuts);
+      g_menu_append_submenu(section, item->label, G_MENU_MODEL(sub));
+      g_object_unref(sub);
+      continue;
+    }
+    char name[32], detailed[48];
+    g_snprintf(name, sizeof name, "c%d", item->command);
+    g_snprintf(detailed, sizeof detailed, "appmenu.%s", name);
+    GSimpleAction *action = item->kind == ITEM_CHECKBOX
+                                ? g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(item->checked))
+                                : g_simple_action_new(name, NULL);
+    g_object_set_data(G_OBJECT(action), "command", GINT_TO_POINTER(item->command));
+    g_simple_action_set_enabled(action, item_enabled(item));
+    g_signal_connect(action, "activate", G_CALLBACK(on_menu_action), w);
+    g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
+    g_object_unref(action);
+    GMenuItem *entry = g_menu_item_new(item->label, detailed);
+    if (item->has_accel) {
+      char *accel = gtk_accelerator_name(item->keyval, item->mods);
+      g_menu_item_set_attribute(entry, "accel", "s", accel);
+      g_free(accel);
+      if (item->bind)
+        gtk_shortcut_controller_add_shortcut(
+            shortcuts, gtk_shortcut_new(gtk_keyval_trigger_new(item->keyval, item->mods), gtk_named_action_new(detailed)));
+    }
+    g_menu_append_item(section, entry);
+    g_object_unref(entry);
+  }
+  g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+  g_object_unref(section);
+  return menu;
+}
+
+// Shows the current application menu in a window, or hides its bar.
+static void attach_menu_bar(Window *w) {
+  GtkWidget *child;
+  while ((child = gtk_widget_get_first_child(w->menu_bar)))
+    gtk_box_remove(GTK_BOX(w->menu_bar), child);
+  if (w->menu_shortcuts) {
+    gtk_widget_remove_controller(GTK_WIDGET(w->window), w->menu_shortcuts);
+    w->menu_shortcuts = NULL;
+  }
+  gboolean shown = app_menu && app_menu->len;
+  gtk_widget_set_visible(w->menu_bar, shown);
+  w->menu_actions = NULL;
+  if (!shown) {
+    gtk_widget_insert_action_group(GTK_WIDGET(w->window), "appmenu", NULL);
+    return;
+  }
+  GSimpleActionGroup *group = g_simple_action_group_new();
+  GtkShortcutController *shortcuts = GTK_SHORTCUT_CONTROLLER(gtk_shortcut_controller_new());
+  // Before the page sees the key, as with menu accelerators elsewhere.
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(shortcuts), GTK_PHASE_CAPTURE);
+  for (guint i = 0; i < app_menu->len; i++) {
+    AppItem *top = g_ptr_array_index(app_menu, i);
+    GMenu *menu = build_gmenu(top->items, w, group, shortcuts);
+    GtkWidget *button = gtk_menu_button_new();
+    // A label child rather than set_label, which adds a dropdown arrow.
+    gtk_menu_button_set_child(GTK_MENU_BUTTON(button), gtk_label_new(top->label));
+    gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(button), FALSE);
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(button), G_MENU_MODEL(menu));
+    gtk_widget_set_sensitive(button, top->enabled);
+    gtk_box_append(GTK_BOX(w->menu_bar), button);
+    g_object_unref(menu);
+  }
+  gtk_widget_insert_action_group(GTK_WIDGET(w->window), "appmenu", G_ACTION_GROUP(group));
+  w->menu_actions = group;
+  g_object_unref(group);
+  w->menu_shortcuts = GTK_EVENT_CONTROLLER(shortcuts);
+  gtk_widget_add_controller(GTK_WIDGET(w->window), w->menu_shortcuts);
+}
+
+static gboolean set_application_menu(JsonNode *node, char **error) {
+  if (!node || !JSON_NODE_HOLDS_ARRAY(node)) {
+    *error = g_strdup("menu must be an array");
+    return FALSE;
+  }
+  int count = 0;
+  GPtrArray *menu = parse_app_items(json_node_get_array(node), 1, &count, error);
+  if (!menu)
+    return FALSE;
+  for (guint i = 0; i < menu->len; i++)
+    if (((AppItem *)g_ptr_array_index(menu, i))->kind != ITEM_SUBMENU) {
+      *error = g_strdup("every top-level item of the application menu must be a submenu");
+      g_ptr_array_unref(menu);
+      return FALSE;
+    }
+  if (app_menu)
+    g_ptr_array_unref(app_menu);
+  app_menu = menu;
+  if (app_commands)
+    g_ptr_array_unref(app_commands);
+  app_commands = g_ptr_array_new();
+  number_commands(app_menu);
+  if (disabled_by_parent)
+    g_hash_table_unref(disabled_by_parent);
+  disabled_by_parent = g_hash_table_new(NULL, NULL);
+  for (guint i = 0; i < app_menu->len; i++) {
+    AppItem *top = g_ptr_array_index(app_menu, i);
+    mark_disabled(top->items, !top->enabled);
+  }
+  GList *list = g_hash_table_get_values(windows);
+  for (GList *l = list; l; l = l->next)
+    attach_menu_bar(l->data);
+  g_list_free(list);
+  return TRUE;
+}
+
+// test.appMenu: the menu as this host shows it.
+static JsonArray *describe_app_menu(GPtrArray *items) {
+  JsonArray *out = json_array_new();
+  for (guint i = 0; items && i < items->len; i++) {
+    AppItem *item = g_ptr_array_index(items, i);
+    JsonObject *o = json_object_new();
+    if (item->kind == ITEM_SEPARATOR) {
+      json_object_set_boolean_member(o, "separator", TRUE);
+    } else {
+      json_object_set_string_member(o, "label", item->label);
+      json_object_set_boolean_member(o, "enabled", item_enabled(item));
+      json_object_set_boolean_member(o, "checked", item->checked);
+      json_object_set_string_member(o, "key", item->has_accel ? item->key : "");
+      JsonArray *mods = json_array_new();
+      if (item->has_accel && (item->mods & GDK_ALT_MASK))
+        json_array_add_string_element(mods, "alt");
+      if (item->has_accel && (item->mods & GDK_CONTROL_MASK))
+        json_array_add_string_element(mods, "ctrl");
+      if (item->has_accel && (item->mods & GDK_SHIFT_MASK))
+        json_array_add_string_element(mods, "shift");
+      json_object_set_array_member(o, "modifiers", mods);
+      if (item->kind == ITEM_SUBMENU)
+        json_object_set_array_member(o, "submenu", describe_app_menu(item->items));
+    }
+    json_array_add_object_element(out, o);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +994,42 @@ static void handle_request(gint64 id, const char *method, JsonObject *p) {
   if (!strcmp(method, "app.quit")) {
     channel_respond(id, NULL);
     quit();
+    return;
+  }
+  if (!strcmp(method, "menu.setApplicationMenu")) {
+    char *error = NULL;
+    if (set_application_menu(json_object_get_member(p, "menu"), &error))
+      channel_respond(id, NULL);
+    else
+      channel_fail(id, "bad_params", error);
+    g_free(error);
+    return;
+  }
+  if (settings.test_hooks && !strcmp(method, "test.appMenu")) {
+    JsonObject *result = json_object_new();
+    json_object_set_array_member(result, "menu", describe_app_menu(app_menu));
+    channel_respond(id, result);
+    return;
+  }
+  if (settings.test_hooks && !strcmp(method, "test.clickAppMenu")) {
+    JsonNode *path = json_object_get_member(p, "path");
+    GPtrArray *items = app_menu;
+    AppItem *item = NULL;
+    for (guint i = 0; path && JSON_NODE_HOLDS_ARRAY(path) && i < json_array_get_length(json_node_get_array(path)); i++) {
+      gint64 index = json_array_get_int_element(json_node_get_array(path), i);
+      if (!items || index < 0 || (guint)index >= items->len) {
+        item = NULL;
+        break;
+      }
+      item = g_ptr_array_index(items, index);
+      items = item->items;
+    }
+    if (!item) {
+      channel_fail(id, "bad_params", "no item at that path");
+      return;
+    }
+    run_app_command(NULL, item->command);
+    channel_respond(id, NULL);
     return;
   }
 
@@ -629,7 +1198,7 @@ int main(int argc, char **argv) {
   channel_start(handle_request, quit);
 
   JsonArray *caps = json_array_new();
-  const char *names[] = {"window", "webview", "ipc", "dialog"};
+  const char *names[] = {"window", "webview", "ipc", "dialog", "app-menu"};
   for (size_t i = 0; i < G_N_ELEMENTS(names); i++)
     json_array_add_string_element(caps, names[i]);
   if (settings.test_hooks)
