@@ -3,8 +3,10 @@
 //! launcher owns it and it works with every core.
 //!
 //! Linux uses the StatusNotifierItem D-Bus protocol, which KDE, GNOME with
-//! the AppIndicator extension, and most other desktops show. macOS and
-//! Windows return `unsupported` for now.
+//! the AppIndicator extension, and most other desktops show. Windows uses a
+//! notification area icon (`Shell_NotifyIconW`) on a thread of its own.
+//! macOS uses an `NSStatusItem`, which AppKit allows only on the main thread
+//! while it runs an event loop: `run_on_worker` gives it that thread.
 
 use neutron_protocol as protocol;
 use serde_json::{json, Value};
@@ -15,8 +17,8 @@ const MAX_ITEMS: usize = 256;
 const MAX_DEPTH: usize = 4;
 
 /// A menu item as `tray.set` receives it.
-// Read only by the Linux tray so far.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Unused where there is no tray.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Normal { id: String, label: String, enabled: bool },
@@ -66,7 +68,7 @@ fn parse_items(menu: &Value, depth: usize, count: &mut usize) -> Result<Vec<Item
 }
 
 /// What the tray reports to the launcher's event loop.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayEvent {
     /// The icon was activated (usually a left click).
@@ -105,8 +107,8 @@ fn read_icon(particle_dir: &Path, rel: &str) -> Result<Vec<u8>, Value> {
 }
 
 /// The parsed `tray.set` parameters.
-// Read only by the Linux tray so far.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Unused where there is no tray.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub tooltip: String,
@@ -125,11 +127,104 @@ pub fn parse_spec(particle_dir: &Path, params: &Value) -> Result<Spec, Value> {
     })
 }
 
+/// Flips a checkbox, as a native menu does, and returns its new state.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
+fn toggle(list: &mut [Item], target: &str) -> Option<bool> {
+    for item in list {
+        match item {
+            Item::Checkbox { id, checked, .. } if id == target => {
+                *checked = !*checked;
+                return Some(*checked);
+            }
+            Item::Submenu { items, .. } => {
+                if let Some(c) = toggle(items, target) {
+                    return Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A decoded icon: straight (not premultiplied) RGBA, row by row.
+#[cfg(any(target_os = "linux", windows))]
+struct Rgba {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn decode_png(png_bytes: &[u8]) -> Result<Rgba, Value> {
+    let bad = |m: String| protocol::error("bad_params", format!("icon: {m}"));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().map_err(|e| bad(e.to_string()))?;
+    let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| bad("too large".into()))?];
+    let frame = reader.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
+    if frame.width > 1024 || frame.height > 1024 {
+        return Err(bad("larger than 1024x1024".into()));
+    }
+    let pixels = match frame.color_type {
+        png::ColorType::Rgba => buf[..frame.buffer_size()].to_vec(),
+        png::ColorType::GrayscaleAlpha => buf[..frame.buffer_size()].chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        other => return Err(bad(format!("unexpected PNG color type {other:?}"))),
+    };
+    Ok(Rgba { width: frame.width, height: frame.height, pixels })
+}
+
+/// Scales `icon` into a `size`×`size` square as BGRA (what Windows icons
+/// take), keeping its aspect ratio and centering it. Shrinking averages the
+/// covered pixels, weighted by alpha so transparent ones add no color;
+/// growing repeats pixels.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn bgra_square(icon: &Rgba, size: u32) -> Vec<u8> {
+    let (w, h, s) = (icon.width as usize, icon.height as usize, size as usize);
+    let longest = w.max(h).max(1);
+    let (dw, dh) = ((w * s / longest).max(1), (h * s / longest).max(1));
+    let (ox, oy) = ((s - dw) / 2, (s - dh) / 2);
+    let span = |i: usize, src: usize, dst: usize| (i * src / dst, ((i + 1) * src / dst).max(i * src / dst + 1));
+    let mut out = vec![0; s * s * 4];
+    for y in 0..dh {
+        let (y0, y1) = span(y, h, dh);
+        for x in 0..dw {
+            let (x0, x1) = span(x, w, dw);
+            let (mut sum, mut n) = ([0u64; 4], 0u64);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let p = &icon.pixels[(sy * w + sx) * 4..][..4];
+                    let a = u64::from(p[3]);
+                    sum = [sum[0] + u64::from(p[0]) * a, sum[1] + u64::from(p[1]) * a, sum[2] + u64::from(p[2]) * a, sum[3] + a];
+                    n += 1;
+                }
+            }
+            // Fully transparent stays zero.
+            let Some(alpha) = std::num::NonZeroU64::new(sum[3]) else { continue };
+            let o = ((y + oy) * s + x + ox) * 4;
+            out[o..o + 4].copy_from_slice(&[(sum[2] / alpha) as u8, (sum[1] / alpha) as u8, (sum[0] / alpha) as u8, (sum[3] / n) as u8]);
+        }
+    }
+    out
+}
+
+/// Runs `f`, the launcher's relay, so that the tray can work. On macOS,
+/// called on the main thread, it runs `f` on a worker thread and AppKit's
+/// event loop on the main thread until `f` returns. Elsewhere, and off the
+/// main thread, it just runs `f` (there the macOS tray is `unsupported`).
+#[cfg(not(target_os = "macos"))]
+pub fn run_on_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    f()
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::run_on_worker;
+
 pub use imp::Tray;
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{Item, Spec, TrayEvent};
+    use super::{decode_png, toggle, Item, Spec, TrayEvent};
     use ksni::blocking::{Handle, TrayMethods};
     use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
     use ksni::MenuItem;
@@ -145,22 +240,10 @@ mod imp {
     }
 
     /// PNG to the ARGB32, network byte order, that StatusNotifierItem wants.
-    fn pixmap(png_bytes: &[u8]) -> Result<ksni::Icon, String> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
-        decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-        let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let mut buf = vec![0; reader.output_buffer_size().ok_or("icon too large")?];
-        let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-        if frame.width > 1024 || frame.height > 1024 {
-            return Err("icon is larger than 1024x1024".into());
-        }
-        let rgba: Vec<u8> = match frame.color_type {
-            png::ColorType::Rgba => buf[..frame.buffer_size()].to_vec(),
-            png::ColorType::GrayscaleAlpha => buf[..frame.buffer_size()].chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-            other => return Err(format!("unexpected PNG color type {other:?}")),
-        };
-        let data = rgba.chunks(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
-        Ok(ksni::Icon { width: frame.width as i32, height: frame.height as i32, data })
+    fn pixmap(png_bytes: &[u8]) -> Result<Vec<ksni::Icon>, Value> {
+        let icon = decode_png(png_bytes)?;
+        let data = icon.pixels.chunks(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+        Ok(vec![ksni::Icon { width: icon.width as i32, height: icon.height as i32, data }])
     }
 
     fn items(list: &[Item]) -> Vec<MenuItem<Sni>> {
@@ -198,25 +281,6 @@ mod imp {
             .collect()
     }
 
-    /// Flips a checkbox, as a native menu does, and returns its new state.
-    fn toggle(list: &mut [Item], target: &str) -> Option<bool> {
-        for item in list {
-            match item {
-                Item::Checkbox { id, checked, .. } if id == target => {
-                    *checked = !*checked;
-                    return Some(*checked);
-                }
-                Item::Submenu { items, .. } => {
-                    if let Some(c) = toggle(items, target) {
-                        return Some(c);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
     /// Labels are shown as given: `_` marks an access key in SNI menus.
     fn escape(label: &str) -> String {
         label.replace('_', "__")
@@ -252,7 +316,7 @@ mod imp {
     impl Tray {
         pub fn new(id: &str, title: &str, spec: Spec, events: Box<dyn Fn(TrayEvent) + Send>) -> Result<Tray, Value> {
             let pixmap = match &spec.icon_png {
-                Some(png) => vec![pixmap(png).map_err(|e| protocol::error("bad_params", format!("icon: {e}")))?],
+                Some(png) => pixmap(png)?,
                 None => Vec::new(),
             };
             let sni = Sni { id: id.to_owned(), title: title.to_owned(), spec, pixmap, events };
@@ -261,7 +325,7 @@ mod imp {
 
         pub fn update(&self, spec: Spec) -> Result<(), Value> {
             let pixmap = match &spec.icon_png {
-                Some(png) => vec![pixmap(png).map_err(|e| protocol::error("bad_params", format!("icon: {e}")))?],
+                Some(png) => pixmap(png)?,
                 None => Vec::new(),
             };
             self.0.update(move |t| {
@@ -279,7 +343,546 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{toggle, Item, Spec, TrayEvent};
+    use dispatch2::DispatchQueue;
+    use neutron_protocol as protocol;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn, NSEventMask, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+        NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSObject, NSSize, NSString};
+    use serde_json::Value;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Set while the main thread runs AppKit's loop in `run_on_worker`.
+    static LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+    pub fn run_on_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+        let Some(mtm) = MainThreadMarker::new() else { return f() };
+        let app = NSApplication::sharedApplication(mtm);
+        // No Dock icon and no menu bar: the launcher stays in the background.
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        app.finishLaunching();
+        let done = AtomicBool::new(false);
+        LOOP_RUNNING.store(true, Ordering::SeqCst);
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let r = f();
+                done.store(true, Ordering::SeqCst);
+                r
+            });
+            // Waiting for events also runs blocks on the main queue, which
+            // is how the worker reaches the tray.
+            while !done.load(Ordering::SeqCst) {
+                let until = NSDate::dateWithTimeIntervalSinceNow(0.25);
+                // SAFETY: NSDefaultRunLoopMode is a constant AppKit defines.
+                let mode = unsafe { NSDefaultRunLoopMode };
+                if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                    app.sendEvent(&event);
+                }
+            }
+            worker.join()
+        });
+        LOOP_RUNNING.store(false, Ordering::SeqCst);
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// The tray, owned by the main thread.
+    struct State {
+        item: Retained<NSStatusItem>,
+        target: Retained<Target>,
+        title: String,
+        spec: Spec,
+        /// Menu item tag -> its `id` and whether it is a checkbox.
+        commands: Vec<(String, bool)>,
+        events: Box<dyn Fn(TrayEvent) + Send>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and Target has
+        // no Drop.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "NeutronTrayTarget"]
+        struct Target;
+
+        impl Target {
+            #[unsafe(method(menuItemClicked:))]
+            fn menu_item_clicked(&self, sender: &NSMenuItem) {
+                STATE.with_borrow_mut(|state| {
+                    let Some(s) = state else { return };
+                    let Some((id, checkbox)) = usize::try_from(sender.tag()).ok().and_then(|i| s.commands.get(i)).cloned() else { return };
+                    let checked = if checkbox { toggle(&mut s.spec.menu, &id) } else { None };
+                    if let Some(c) = checked {
+                        sender.setState(if c { NSControlStateValueOn } else { NSControlStateValueOff });
+                    }
+                    (s.events)(TrayEvent::MenuClicked { id, checked });
+                });
+            }
+
+            #[unsafe(method(buttonClicked:))]
+            fn button_clicked(&self, _sender: Option<&AnyObject>) {
+                STATE.with_borrow(|state| {
+                    if let Some(s) = state {
+                        (s.events)(TrayEvent::Clicked);
+                    }
+                });
+            }
+        }
+    );
+
+    impl Target {
+        fn new(mtm: MainThreadMarker) -> Retained<Target> {
+            // SAFETY: plain NSObject initialization.
+            unsafe { msg_send![Target::alloc(mtm), init] }
+        }
+    }
+
+    fn build_menu(list: &[Item], target: &Target, commands: &mut Vec<(String, bool)>, mtm: MainThreadMarker) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        for item in list {
+            let (label, enabled) = match item {
+                Item::Separator => {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    continue;
+                }
+                Item::Normal { label, enabled, .. } | Item::Checkbox { label, enabled, .. } | Item::Submenu { label, enabled, .. } => (label, *enabled),
+            };
+            let action = if matches!(item, Item::Submenu { .. }) { None } else { Some(sel!(menuItemClicked:)) };
+            // SAFETY: the action is a method of `target`, which outlives the
+            // menu (both are replaced together in `apply`).
+            let entry = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(label), action, &NSString::new()) };
+            entry.setEnabled(enabled);
+            match item {
+                Item::Normal { id, .. } | Item::Checkbox { id, .. } => {
+                    // SAFETY: as above.
+                    unsafe { entry.setTarget(Some(target)) };
+                    entry.setTag(commands.len() as isize);
+                    commands.push((id.clone(), matches!(item, Item::Checkbox { .. })));
+                    if let Item::Checkbox { checked, .. } = item {
+                        entry.setState(if *checked { NSControlStateValueOn } else { NSControlStateValueOff });
+                    }
+                }
+                Item::Submenu { items, .. } => entry.setSubmenu(Some(&build_menu(items, target, commands, mtm))),
+                Item::Separator => unreachable!(),
+            }
+            menu.addItem(&entry);
+        }
+        menu
+    }
+
+    /// Shows `s.spec`: icon (or the particle name without one), tooltip, and
+    /// menu. With a menu, a click opens it, as with every macOS status item;
+    /// without one, a click is reported.
+    fn apply(s: &mut State, mtm: MainThreadMarker) -> Result<(), Value> {
+        let button = s.item.button(mtm).ok_or_else(|| protocol::error("internal", "status item without a button"))?;
+        match &s.spec.icon_png {
+            Some(png) => {
+                let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(png))
+                    .ok_or_else(|| protocol::error("bad_params", "icon: macOS cannot read this PNG"))?;
+                // The menu bar is 22 points high; 18 leaves the usual margin.
+                let size = image.size();
+                let height = 18.0;
+                let width = if size.height > 0.0 { (size.width * height / size.height).min(36.0) } else { height };
+                image.setSize(NSSize::new(width, height));
+                button.setImage(Some(&image));
+                button.setTitle(&NSString::new());
+            }
+            None => {
+                button.setImage(None);
+                button.setTitle(&NSString::from_str(&s.title));
+            }
+        }
+        button.setToolTip((!s.spec.tooltip.is_empty()).then(|| NSString::from_str(&s.spec.tooltip)).as_deref());
+        s.commands.clear();
+        if s.spec.menu.is_empty() {
+            s.item.setMenu(None);
+            // SAFETY: `target` lives as long as the status item.
+            unsafe {
+                button.setTarget(Some(&s.target));
+                button.setAction(Some(sel!(buttonClicked:)));
+            }
+        } else {
+            let menu = build_menu(&s.spec.menu, &s.target, &mut s.commands, mtm);
+            s.item.setMenu(Some(&menu));
+        }
+        Ok(())
+    }
+
+    /// Runs `f` on the main thread and waits for it.
+    fn on_main<R: Send>(f: impl FnOnce(MainThreadMarker) -> R + Send) -> R {
+        let mut result = None;
+        DispatchQueue::main().exec_sync(|| result = Some(f(MainThreadMarker::new().expect("the main queue runs on the main thread"))));
+        result.expect("exec_sync ran the block")
+    }
+
+    pub struct Tray;
+
+    impl Tray {
+        pub fn new(_id: &str, title: &str, spec: Spec, events: Box<dyn Fn(TrayEvent) + Send>) -> Result<Tray, Value> {
+            if !LOOP_RUNNING.load(Ordering::SeqCst) {
+                return Err(protocol::error("unsupported", "the macOS tray needs the launcher on the main thread"));
+            }
+            let title = title.to_owned();
+            on_main(move |mtm| {
+                let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+                let mut state = State { item, target: Target::new(mtm), title, spec, commands: Vec::new(), events };
+                if let Err(e) = apply(&mut state, mtm) {
+                    NSStatusBar::systemStatusBar().removeStatusItem(&state.item);
+                    return Err(e);
+                }
+                STATE.set(Some(state));
+                Ok(Tray)
+            })
+        }
+
+        pub fn update(&self, spec: Spec) -> Result<(), Value> {
+            on_main(move |mtm| {
+                STATE.with_borrow_mut(|state| {
+                    let s = state.as_mut().expect("a Tray has a state");
+                    let old = std::mem::replace(&mut s.spec, spec);
+                    apply(s, mtm).inspect_err(|_| {
+                        s.spec = old;
+                        let _ = apply(s, mtm);
+                    })
+                })
+            })
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            on_main(|_| {
+                if let Some(s) = STATE.take() {
+                    NSStatusBar::systemStatusBar().removeStatusItem(&s.item);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{bgra_square, decode_png, toggle, Item, Rgba, Spec, TrayEvent};
+    use neutron_protocol as protocol;
+    use serde_json::Value;
+    use std::cell::RefCell;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        TrackPopupMenu, TranslateMessage, HICON, HMENU, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+        SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    };
+
+    /// The icon's callback message.
+    const WM_TRAY: u32 = WM_APP + 1;
+    /// Commands are waiting in the queue.
+    const WM_COMMANDS: u32 = WM_APP + 2;
+    /// Explorer's broadcast after it restarts, when icons must be added again.
+    static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+    enum Command {
+        Update(Spec, Option<Rgba>),
+        Remove,
+    }
+
+    /// The tray, owned by its thread.
+    struct State {
+        hwnd: HWND,
+        /// The particle's icon, or `None` for the stock application icon.
+        icon: Option<HICON>,
+        spec: Spec,
+        events: Box<dyn Fn(TrayEvent) + Send>,
+        commands: Receiver<Command>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    /// An icon of the small-icon size from straight RGBA.
+    fn make_icon(image: &Rgba) -> Option<HICON> {
+        // SAFETY: plain GDI calls; `bits` points to size*size*4 bytes.
+        unsafe {
+            let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 256) as u32;
+            let pixels = bgra_square(image, size);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                biHeight: -(size as i32), // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits = null_mut();
+            let color = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if color.is_null() || bits.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+            // An all-zero mask: the color bitmap's alpha decides.
+            let mask_bits = vec![0u8; (size.div_ceil(16) * 2 * size) as usize];
+            let mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr().cast());
+            let icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color });
+            DeleteObject(color);
+            DeleteObject(mask);
+            (!icon.is_null()).then_some(icon)
+        }
+    }
+
+    fn notify(s: &State, message: u32) -> bool {
+        // SAFETY: NOTIFYICONDATAW is plain data; zero is valid for every field.
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = s.hwnd;
+        data.uID = 1;
+        if message != NIM_DELETE {
+            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            data.uCallbackMessage = WM_TRAY;
+            // SAFETY: loads a stock icon.
+            data.hIcon = s.icon.unwrap_or_else(|| unsafe { LoadIconW(null_mut(), IDI_APPLICATION) });
+            for (dst, src) in data.szTip.iter_mut().zip(s.spec.tooltip.encode_utf16().take(127)) {
+                *dst = src;
+            }
+        }
+        // SAFETY: `data` is initialized as the call needs.
+        unsafe { Shell_NotifyIconW(message, &data) != 0 }
+    }
+
+    fn set_icon(s: &mut State, image: Option<Rgba>) {
+        if let Some(old) = s.icon.take() {
+            // SAFETY: an icon this tray created.
+            unsafe { DestroyIcon(old) };
+        }
+        s.icon = image.as_ref().and_then(make_icon);
+    }
+
+    /// Builds the menu; `commands[n - 1]` is command `n`'s id and whether it
+    /// is a checkbox.
+    fn build_menu(list: &[Item], commands: &mut Vec<(String, bool)>) -> HMENU {
+        // SAFETY: plain menu calls; DestroyMenu on the root frees submenus.
+        unsafe {
+            let menu = CreatePopupMenu();
+            for item in list {
+                let disabled = |enabled: bool| if enabled { 0 } else { MF_GRAYED };
+                match item {
+                    Item::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, null()),
+                    Item::Normal { id, label, enabled } | Item::Checkbox { id, label, enabled, .. } => {
+                        let checked = matches!(item, Item::Checkbox { checked: true, .. });
+                        commands.push((id.clone(), matches!(item, Item::Checkbox { .. })));
+                        let flags = MF_STRING | disabled(*enabled) | if checked { MF_CHECKED } else { 0 };
+                        AppendMenuW(menu, flags, commands.len(), wide(&escape(label)).as_ptr())
+                    }
+                    Item::Submenu { label, enabled, items } => {
+                        let sub = build_menu(items, commands);
+                        AppendMenuW(menu, MF_STRING | MF_POPUP | disabled(*enabled), sub as usize, wide(&escape(label)).as_ptr())
+                    }
+                };
+            }
+            menu
+        }
+    }
+
+    /// Labels are shown as given: `&` marks an access key in Windows menus.
+    fn escape(label: &str) -> String {
+        label.replace('&', "&&")
+    }
+
+    fn show_menu(hwnd: HWND) {
+        let mut commands = Vec::new();
+        let Some(menu) = STATE.with_borrow(|s| s.as_ref().filter(|s| !s.spec.menu.is_empty()).map(|s| build_menu(&s.spec.menu, &mut commands))) else {
+            return;
+        };
+        // SAFETY: plain window and menu calls. The state is not borrowed
+        // while the menu's modal loop runs, since it dispatches messages.
+        let chosen = unsafe {
+            let mut at = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut at);
+            // Without this, the menu does not close when the user clicks
+            // elsewhere.
+            SetForegroundWindow(hwnd);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, at.x, at.y, 0, hwnd, null());
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            chosen
+        };
+        let Some((id, checkbox)) = usize::try_from(chosen).ok().and_then(|n| n.checked_sub(1)).and_then(|i| commands.get(i)).cloned() else { return };
+        STATE.with_borrow_mut(|state| {
+            if let Some(s) = state {
+                let checked = if checkbox { toggle(&mut s.spec.menu, &id) } else { None };
+                (s.events)(TrayEvent::MenuClicked { id, checked });
+            }
+        });
+    }
+
+    fn run_commands(hwnd: HWND) {
+        loop {
+            let Some(command) = STATE.with_borrow(|s| s.as_ref().and_then(|s| s.commands.try_recv().ok())) else { return };
+            match command {
+                Command::Update(spec, image) => STATE.with_borrow_mut(|state| {
+                    if let Some(s) = state {
+                        s.spec = spec;
+                        set_icon(s, image);
+                        notify(s, NIM_MODIFY);
+                    }
+                }),
+                Command::Remove => {
+                    if let Some(mut s) = STATE.take() {
+                        notify(&s, NIM_DELETE);
+                        set_icon(&mut s, None);
+                    }
+                    // SAFETY: this thread's own window.
+                    unsafe {
+                        DestroyWindow(hwnd);
+                        PostQuitMessage(0);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match message {
+            WM_TRAY => match lparam as u32 {
+                WM_LBUTTONUP => STATE.with_borrow(|s| {
+                    if let Some(s) = s {
+                        (s.events)(TrayEvent::Clicked);
+                    }
+                }),
+                WM_RBUTTONUP => show_menu(hwnd),
+                _ => {}
+            },
+            WM_COMMANDS => run_commands(hwnd),
+            m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => STATE.with_borrow(|s| {
+                if let Some(s) = s {
+                    notify(s, NIM_ADD);
+                }
+            }),
+            // SAFETY: the default handling for every other message.
+            _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+        0
+    }
+
+    /// The tray thread: a hidden window that receives the icon's messages.
+    fn run(spec: Spec, image: Option<Rgba>, events: Box<dyn Fn(TrayEvent) + Send>, commands: Receiver<Command>, ready: Sender<Result<usize, Value>>) {
+        // SAFETY: plain window calls on this thread's own window.
+        unsafe {
+            let class = wide("NeutronTray");
+            let instance = GetModuleHandleW(null());
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(window_proc);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            // Fails harmlessly when an earlier tray registered the class.
+            RegisterClassW(&wc);
+            TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+            // A hidden top-level window rather than a message-only one, so
+            // that it can take the foreground for the menu and receives the
+            // TaskbarCreated broadcast.
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
+            if hwnd.is_null() {
+                let _ = ready.send(Err(protocol::error("unsupported", "cannot create the tray window")));
+                return;
+            }
+            let mut state = State { hwnd, icon: None, spec, events, commands };
+            set_icon(&mut state, image);
+            if !notify(&state, NIM_ADD) {
+                set_icon(&mut state, None);
+                DestroyWindow(hwnd);
+                let _ = ready.send(Err(protocol::error("unsupported", "no notification area (Shell_NotifyIconW failed)")));
+                return;
+            }
+            STATE.set(Some(state));
+            let _ = ready.send(Ok(hwnd as usize));
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    pub struct Tray {
+        /// The tray thread's window, as an integer because HWND is not Send.
+        hwnd: usize,
+        commands: Sender<Command>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Tray {
+        pub fn new(_id: &str, _title: &str, spec: Spec, events: Box<dyn Fn(TrayEvent) + Send>) -> Result<Tray, Value> {
+            let image = spec.icon_png.as_deref().map(decode_png).transpose()?;
+            let (commands, queue) = mpsc::channel();
+            let (ready, started) = mpsc::channel();
+            let thread = std::thread::Builder::new()
+                .name("neutron-tray".into())
+                .spawn(move || run(spec, image, events, queue, ready))
+                .map_err(|e| protocol::error("internal", e.to_string()))?;
+            match started.recv() {
+                Ok(Ok(hwnd)) => Ok(Tray { hwnd, commands, thread: Some(thread) }),
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    Err(protocol::error("internal", "the tray thread ended"))
+                }
+            }
+        }
+
+        pub fn update(&self, spec: Spec) -> Result<(), Value> {
+            let image = spec.icon_png.as_deref().map(decode_png).transpose()?;
+            self.send(Command::Update(spec, image));
+            Ok(())
+        }
+
+        fn send(&self, command: Command) {
+            if self.commands.send(command).is_ok() {
+                // SAFETY: posting to a window; a stale handle just fails.
+                unsafe { PostMessageW(self.hwnd as HWND, WM_COMMANDS, 0, 0) };
+            }
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            self.send(Command::Remove);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod imp {
     use super::{Spec, TrayEvent};
     use neutron_protocol as protocol;
@@ -289,7 +892,7 @@ mod imp {
 
     impl Tray {
         pub fn new(_id: &str, _title: &str, _spec: Spec, _events: Box<dyn Fn(TrayEvent) + Send>) -> Result<Tray, Value> {
-            Err(protocol::error("unsupported", "the tray is only implemented on Linux so far"))
+            Err(protocol::error("unsupported", "there is no tray on this OS"))
         }
         pub fn update(&self, _spec: Spec) -> Result<(), Value> {
             Ok(())
@@ -328,6 +931,24 @@ mod tests {
         ] {
             assert!(parse_menu(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn icons_scale_into_a_centered_square() {
+        // 4x2: an opaque red left half, a right half of opaque blue and
+        // transparent green pixels.
+        let (r, b, t) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 0]);
+        let rows = [[r, r, b, t], [r, r, t, b]];
+        let icon = Rgba { width: 4, height: 2, pixels: rows.iter().flatten().flatten().copied().collect() };
+        let out = bgra_square(&icon, 2);
+        // Scaled to 2x1, centered in rows 0-1 at row 0 (offset (2 - 1) / 2).
+        // Left: all red. Right: blue only (the green adds no color), at half
+        // opacity. BGRA order.
+        assert_eq!(out, vec![0, 0, 255, 255, 255, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Growing repeats pixels.
+        let one = Rgba { width: 1, height: 1, pixels: vec![10, 20, 30, 255] };
+        assert_eq!(bgra_square(&one, 2), [30, 20, 10, 255].repeat(4));
     }
 
     #[test]

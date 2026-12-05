@@ -4,7 +4,9 @@
 //! in `docs/backend-api.md`.
 
 pub mod particle;
-mod tray;
+// Public only for tests/tray.rs, which needs the real main thread.
+#[doc(hidden)]
+pub mod tray;
 
 use neutron_manager::{EngineRequirement, InstalledCore, Store};
 use neutron_protocol::{self as protocol, Message};
@@ -241,6 +243,11 @@ pub fn data_dir_of(particle: &Particle) -> PathBuf {
 
 /// Runs a particle until it quits. Returns the process exit code.
 pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
+    // On macOS the tray needs the main thread, so the relay moves off it.
+    tray::run_on_worker(|| relay(particle, core, runtime, options))
+}
+
+fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
     // Held until the particle exits, so updates never remove a core it runs on.
     let _leases = [Some(core), runtime]
         .into_iter()
