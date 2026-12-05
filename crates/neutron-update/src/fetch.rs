@@ -425,6 +425,15 @@ mod tests {
         install_core(&store, &tmp.join("cores"), &release, "stable", current_platform(), &shared).unwrap();
     }
 
+    // Symlinks in archives are refused on Windows by design.
+    #[cfg(not(unix))]
+    #[test]
+    fn refuses_symlinks_on_windows() {
+        let (_tmp, r) = extract(&[E::Dir("A/"), E::Symlink("Current", "A")]);
+        assert!(matches!(r, Err(Error::Io(ref e)) if e.kind() == io::ErrorKind::Unsupported), "{r:?}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn extracts_files_dirs_and_inner_symlinks() {
         let (tmp, r) = extract(&[

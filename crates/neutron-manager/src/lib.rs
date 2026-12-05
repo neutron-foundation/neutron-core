@@ -252,7 +252,7 @@ impl Store {
                 make_writable(&old)?;
                 fs::remove_dir_all(&old)?;
             }
-            fs::rename(&target, &old)?;
+            rename_dir(&target, &old)?;
             fs::rename(&staging, &target)?;
             make_writable(&old)?;
             fs::remove_dir_all(&old)?;
@@ -295,7 +295,7 @@ impl Store {
         // and makes the rename fail instead.
         #[cfg(windows)]
         drop(file);
-        fs::rename(&core.dir, &trash)?;
+        rename_dir(&core.dir, &trash)?;
         #[cfg(not(windows))]
         drop(file);
         make_writable(&trash)?;
@@ -430,6 +430,21 @@ fn set_read_only(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Renames a core directory. macOS refuses to rename a directory the caller
+/// cannot write, even within one parent, and installed cores are read-only,
+/// so the top directory is made writable first and restored if the rename
+/// fails.
+fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        set_mode(from, true)?;
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        if cfg!(unix) {
+            let _ = set_mode(from, false);
+        }
+    })
 }
 
 fn make_writable(dir: &Path) -> io::Result<()> {
