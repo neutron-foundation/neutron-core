@@ -96,12 +96,11 @@ fn info_plist(particle: &Particle, exe: &str) -> String {
     out
 }
 
-#[cfg(test)]
+// Unix only: the names it tries are fine on macOS but not on Windows.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    // Unix only: the names it tries are fine on macOS but not on Windows.
-    #[cfg(unix)]
     #[test]
     fn keeps_one_bundle_per_particle_named_after_it() {
         let dir = std::env::temp_dir().join(format!("neutron-bundle-test-{}", std::process::id()));
