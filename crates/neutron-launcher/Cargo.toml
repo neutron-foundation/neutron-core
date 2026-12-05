@@ -1,0 +1,12 @@
+[package]
+name = "neutron-launcher"
+description = "Starts a particle on its core and relays the core protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+neutron-protocol.workspace = true
+neutron-manager.workspace = true

@@ -1,0 +1,79 @@
+//! `neutron`: run particles and manage cores.
+//!
+//!   neutron run <particle dir> [--debug-port N] [-- host switches...]
+//!   neutron cores list
+//!   neutron cores install <prepared core dir> [--root DIR]
+//!   neutron cores remove <engine>-<version>
+//!   neutron resolve <particle dir>
+
+use neutron_launcher::{particle::Particle, resolve_core, run, Options};
+use neutron_manager::Store;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Err(e) => {
+            eprintln!("neutron: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<i32, String> {
+    let store = Store::open_default();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["run", dir, rest @ ..] => {
+            let particle = Particle::load(&PathBuf::from(dir))?;
+            let core = resolve_core(&particle, &store)?;
+            let mut options = Options::default();
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match *a {
+                    "--debug-port" => options.debug_port = Some(it.next().ok_or("--debug-port needs a value")?.parse().map_err(|_| "bad port")?),
+                    "--" => options.host_args.extend(it.by_ref().map(|s| s.to_string())),
+                    other => return Err(format!("unknown option {other}")),
+                }
+            }
+            if std::env::var_os("NEUTRON_NO_SANDBOX").is_some() {
+                options.host_args.push("--no-sandbox".into());
+            }
+            run(&particle, &core, &options)
+        }
+        ["resolve", dir] => {
+            let particle = Particle::load(&PathBuf::from(dir))?;
+            let core = resolve_core(&particle, &store)?;
+            println!("{}", core.dir.display());
+            Ok(0)
+        }
+        ["cores", "list"] => {
+            for c in store.list() {
+                println!("{}\t{}\t{}", c.info.engine, c.info.version, c.dir.display());
+            }
+            Ok(0)
+        }
+        ["cores", "install", src, rest @ ..] => {
+            let root = match rest {
+                ["--root", r] => PathBuf::from(r),
+                [] => store.roots.first().cloned().ok_or("no core root")?,
+                _ => return Err("usage: neutron cores install <dir> [--root DIR]".into()),
+            };
+            let core = store.install_dir(&PathBuf::from(src), &root).map_err(|e| e.to_string())?;
+            println!("{}", core.dir.display());
+            Ok(0)
+        }
+        ["cores", "remove", name] => {
+            let core = store
+                .list()
+                .into_iter()
+                .find(|c| format!("{}-{}", c.info.engine, c.info.version) == *name)
+                .ok_or_else(|| format!("no installed core {name}"))?;
+            store.remove(&core).map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        _ => Err("usage: neutron run <dir> | resolve <dir> | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version>".into()),
+    }
+}

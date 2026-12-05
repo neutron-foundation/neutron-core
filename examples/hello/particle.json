@@ -1,0 +1,7 @@
+{
+  "id": "dev.neutron.examples.hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "engine": { "chromium": "^156" },
+  "window": { "title": "Hello from Neutron", "width": 640, "height": 420 }
+}

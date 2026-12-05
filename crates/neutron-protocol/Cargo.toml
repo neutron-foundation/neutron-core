@@ -1,0 +1,9 @@
+[package]
+name = "neutron-protocol"
+description = "Framing and message types for the Neutron core protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "neutron-manager"
+description = "Neutron core store: install, list, resolve, and remove cores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true

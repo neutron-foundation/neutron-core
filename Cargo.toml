@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+semver = "1"
+neutron-protocol = { path = "crates/neutron-protocol" }
+neutron-manager = { path = "crates/neutron-manager" }
+neutron-launcher = { path = "crates/neutron-launcher" }
+
+[profile.release]
+strip = true
+lto = true
