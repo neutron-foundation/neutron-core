@@ -5,6 +5,7 @@
 // reports the "test-hooks" capability, otherwise the DevTools endpoint when it
 // reports "devtools"; with neither they are skipped. Every other check uses
 // the protocol alone.
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -77,6 +78,92 @@ const forgeScript = `(async () => {
   }
   return out.length ? out.join('; ') : 'no bridge channel'
 })()`
+
+// The application menu. With test hooks, reads the menu back as the host
+// built it and chooses items as a click would.
+async function appMenuChecks(windowId) {
+	const setMenu = (menu) => request('menu.setApplicationMenu', { menu })
+	const read = async () => (await request('test.appMenu')).result?.menu
+	const hooks = host.caps().includes('test-hooks')
+	const cmd = process.platform === 'darwin' ? 'cmd' : 'ctrl'
+	const menu = [
+		{ label: 'App', submenu: [{ role: 'about', label: 'About Conformance' }, { type: 'separator' }, { role: 'quit' }] },
+		{
+			label: 'File',
+			submenu: [
+				{ id: 'new', label: 'New & Open', accelerator: 'CmdOrCtrl+Shift+N' },
+				{ id: 'reload', label: 'Reload', accelerator: 'F5' },
+				{ id: 'off', label: 'Off', enabled: false },
+				{ type: 'separator' },
+				{ id: 'wrap', label: 'Wrap', type: 'checkbox', checked: true },
+				{ label: 'More', submenu: [{ id: 'deep', label: 'Deep', accelerator: 'Alt+Plus' }] },
+			],
+		},
+		{ label: 'Edit', submenu: [{ role: 'copy' }, { role: 'paste', label: 'Paste Here', enabled: false }] },
+		{ label: 'Gone', enabled: false, submenu: [{ id: 'x', label: 'X' }] },
+	]
+	report((await setMenu(menu)).result !== undefined, 'menu.setApplicationMenu accepts a menu')
+	// [label, enabled, checked, key, modifiers, submenu]; '?' is not checked
+	// (whether Copy is enabled depends on the page's selection).
+	const shape = (items) => items.map((i) => (i.separator ? '-' : [i.label, i.enabled, i.checked, i.key, i.modifiers.join('+'), i.submenu ? shape(i.submenu) : null]))
+	const expected = [
+		['App', true, false, '', '', [['About Conformance', true, false, '', '', null], '-', ['Quit', true, false, 'q', cmd, null]]],
+		[
+			'File', true, false, '', '',
+			[
+				['New & Open', true, false, 'n', [cmd, 'shift'].sort().join('+'), null],
+				['Reload', true, false, 'f5', '', null],
+				['Off', false, false, '', '', null],
+				'-',
+				['Wrap', true, true, '', '', null],
+				['More', true, false, '', '', [['Deep', true, false, 'plus', 'alt', null]]],
+			],
+		],
+		['Edit', true, false, '', '', [['Copy', '?', false, 'c', cmd, null], ['Paste Here', false, false, 'v', cmd, null]]],
+		['Gone', false, false, '', '', [['X', true, false, '', '', null]]],
+	]
+	const matches = (a, e) => e === '?' || (Array.isArray(e) ? Array.isArray(a) && a.length === e.length && e.every((x, i) => matches(a[i], x)) : a === e)
+	if (!hooks) return report(null, 'application menu contents', 'host has no test-hooks')
+
+	const built = await read()
+	report(matches(shape(built ?? []), expected), 'the application menu has the labels, states, roles, and accelerators given', JSON.stringify(shape(built ?? [])))
+	if (process.env.NEUTRON_SCREENSHOT && process.platform === 'darwin') {
+		await request('window.focus', { windowId })
+		await sleep(1000)
+		execFileSync('screencapture', ['-x', process.env.NEUTRON_SCREENSHOT])
+	}
+
+	for (const bad of [
+		[{ id: 'top', label: 'Not a submenu' }],
+		[{ label: 'File', submenu: [{ id: 'a', label: 'A', accelerator: 'Hyper+A' }] }],
+		[{ label: 'File', submenu: [{ role: 'launchMissiles' }] }],
+		[{ label: 'File', submenu: [{ label: 'no id' }] }],
+	]) {
+		const r = await setMenu(bad)
+		report(r.error?.code === 'bad_params', 'a malformed application menu gets bad_params', `${JSON.stringify(bad)}: ${JSON.stringify(r.error)}`)
+	}
+	report(JSON.stringify(await read()) === JSON.stringify(built), 'a malformed application menu leaves the current one')
+
+	const click = (path) => request('test.clickAppMenu', { path })
+	const clicked = (id) => waitEvent((m) => m.event === 'menu.clicked' && m.params.id === id, 5000).catch(() => null)
+	await click([1, 0])
+	const chosen = await clicked('new')
+	report(chosen !== null && chosen.params.checked === undefined && [undefined, windowId].includes(chosen.params.windowId), 'choosing an item sends menu.clicked with its id', JSON.stringify(chosen?.params))
+	await click([1, 4])
+	const wrap = await clicked('wrap')
+	const after = await read()
+	report(wrap?.params.checked === false && after?.[1].submenu[4].checked === false, 'choosing a checkbox flips it and reports the new state', JSON.stringify(wrap?.params))
+	await click([1, 2])
+	report((await clicked('off')) === null, 'a disabled item sends nothing')
+
+	report((await setMenu([])).result !== undefined, 'an empty application menu is accepted')
+	const empty = shape((await read()) ?? [])
+	report(
+		process.platform !== 'darwin' || (empty.length === 1 && empty[0][5].some((i) => i[0] === 'Quit')),
+		'an empty application menu keeps Quit on macOS',
+		JSON.stringify(empty),
+	)
+}
 
 try {
 	const hello = await host.hello()
@@ -181,6 +268,9 @@ try {
 	} else {
 		report(null, 'menu.popup', 'host has no menu capability')
 	}
+
+	if (host.caps().includes('app-menu')) await appMenuChecks(windowId)
+	else report(null, 'menu.setApplicationMenu', 'host has no app-menu capability')
 
 	await request('window.setTitle', { windowId, title: 'Renamed' })
 	report((await request('window.close', { windowId })).result !== undefined, 'window.close succeeds')

@@ -262,6 +262,68 @@ test('Menu.popup and Tray map onto menu.popup and tray.set', async (t) => {
 	})
 })
 
+test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
+	const l = new FakeLauncher(path.join(fixtures, 'appmenu'), 'main.js', { info: { name: 'Chat', capabilities: ['window', 'webview', 'ipc', 'app-menu'] } })
+	t.after(() => l.kill())
+	await new Promise((r) => setTimeout(r, 200))
+	assert.equal(l.received.filter((m) => m.method).length, 0, 'a menu set before ready waits for it')
+	l.ready()
+	const { params } = await l.waitForRequest('menu.setApplicationMenu')
+	const ids = []
+	const strip = (items) => items.map(({ id, submenu, ...rest }) => (id !== undefined && ids.push(id), submenu ? { ...rest, submenu: strip(submenu) } : rest))
+	assert.deepEqual(strip(params.menu), [
+		{
+			label: 'Chat',
+			enabled: true,
+			submenu: [
+				{ role: 'about', enabled: true, label: 'About Chat' },
+				{ type: 'separator' },
+				{ role: 'hide', enabled: true, label: 'Hide Chat' },
+				{ role: 'hideOthers', enabled: true },
+				{ role: 'unhide', enabled: true },
+				{ type: 'separator' },
+				{ role: 'quit', enabled: true, label: 'Quit Chat' },
+			],
+		},
+		{
+			label: 'File',
+			enabled: true,
+			submenu: [
+				{ label: 'New Chat', enabled: true, accelerator: 'CmdOrCtrl+N' },
+				{ label: 'Mute', enabled: true, type: 'checkbox', checked: true },
+				// toggleDevTools is left out; a role with its own label and accelerator keeps them.
+				{ role: 'quit', enabled: true, label: 'Quit Now', accelerator: 'Ctrl+Q' },
+			],
+		},
+		{
+			label: 'Edit',
+			enabled: true,
+			submenu: ['undo', 'redo', null, 'cut', 'copy', 'paste', 'pasteAndMatchStyle', 'delete', 'selectAll'].map((role) => (role ? { role, enabled: true } : { type: 'separator' })),
+		},
+	])
+	assert.equal(ids.length, 2)
+	assert.match(l.stderr, /MenuItem role 'toggleDevTools' is not supported by Neutron yet/)
+	assert.match(l.stderr, /top-level items that are not submenus are left out/)
+
+	await l.waitForRequest('window.create')
+	l.event('webview.loaded', { windowId: 100, url: 'particle://app/index.html' })
+	await l.waitForLine('loaded')
+	const [newChat, mute] = params.menu[1].submenu
+	l.event('menu.clicked', { id: newChat.id, windowId: 100 })
+	assert.equal(await l.waitForLine('new window '), 'new window true')
+	l.event('menu.clicked', { id: mute.id, checked: false })
+	assert.equal(await l.waitForLine('mute '), 'mute false')
+})
+
+test('Menu.setApplicationMenu on a core without app-menu warns and sends nothing', async (t) => {
+	const l = new FakeLauncher(path.join(fixtures, 'appmenu'), 'main.js')
+	t.after(() => l.kill())
+	l.ready()
+	await l.waitForRequest('window.create')
+	assert.match(l.stderr, /the chromium core has no application menu bar; the menu is not shown/)
+	assert.ok(!l.received.some((m) => m.method === 'menu.setApplicationMenu'))
+})
+
 test("ES module main: import from 'electron', loadFile with query and hash, default quit", async (t) => {
 	const l = new FakeLauncher(path.join(fixtures, 'esm'), 'main.mjs')
 	t.after(() => l.kill())
