@@ -54,6 +54,8 @@ jobs:
           { echo '### Linux: shared core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Sandbox under Ubuntu's user namespace restriction
         run: |
+          # Each mode must run even when an earlier one fails.
+          set +e
           run() { xvfb-run -a spikes/phase0/linux/check-sandbox.sh "$CORE" "$1" 2>&1 | tee -a sandbox.txt; return "${PIPESTATUS[0]}"; }
           chmod -R u+w "$CORE"
           run userns; userns=$?
@@ -119,7 +121,7 @@ jobs:
           echo "CEF_DIR=$(cygpath -m "$RUNNER_TEMP")/cef_binary_${CEF_VERSION}_windows64_minimal" >> "$GITHUB_ENV"
       - name: Build core host and install the core
         run: |
-          cmake -G "Visual Studio 17 2022" -A x64 -S spikes/phase0/core-host -B build -DCEF_ROOT="$CEF_DIR" -DUSE_SANDBOX=OFF
+          cmake -A x64 -S spikes/phase0/core-host -B build -DCEF_ROOT="$CEF_DIR" -DUSE_SANDBOX=OFF
           cmake --build build --config Release
           core="C:/ProgramData/Neutron/cores/chromium-${CEF_VERSION##*chromium-}"
           mkdir -p "$core"
