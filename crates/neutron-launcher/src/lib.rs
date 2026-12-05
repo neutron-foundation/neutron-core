@@ -3,6 +3,8 @@
 //! controller. With a backend, relays between backend and host as described
 //! in `docs/backend-api.md`.
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mac_bundle;
 pub mod particle;
 // Public only for tests/tray.rs, which needs the real main thread.
 #[doc(hidden)]
@@ -191,7 +193,10 @@ fn resolve_any(reqs: &[EngineRequirement], store: &Store) -> Result<InstalledCor
 fn host_command(particle: &Particle, core: &InstalledCore, options: &Options) -> Result<Command, String> {
     let profile = particle.profile_dir();
     std::fs::create_dir_all(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
-    let mut cmd = Command::new(core.host_path());
+    // On macOS the particle's own app bundle gives it its name in the menu
+    // bar, Dock, and permission prompts.
+    let host = if cfg!(target_os = "macos") && core.info.bundle_host { mac_bundle::prepare(particle, &core.host_path())? } else { core.host_path() };
+    let mut cmd = Command::new(host);
     cmd.arg(format!("--neutron-particle={}", particle.id))
         .arg(format!("--neutron-profile={}", profile.display()))
         .arg(format!("--neutron-name={}", particle.name))

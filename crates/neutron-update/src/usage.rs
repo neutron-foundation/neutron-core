@@ -169,7 +169,7 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn info(engine: &str, version: &str) -> CoreInfo {
-        CoreInfo { engine: engine.into(), version: version.into(), host: "host".into(), capabilities: vec![] }
+        CoreInfo { engine: engine.into(), version: version.into(), host: "host".into(), ..Default::default() }
     }
 
     fn install(tmp: &Tmp, store: &Store, engine: &str, version: &str) -> InstalledCore {

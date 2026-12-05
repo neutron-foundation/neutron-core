@@ -30,7 +30,7 @@ rm -rf "$core"
 mkdir -p "$core"
 cp "$build/neutron-wkwebview-host" "$core/neutron-wkwebview-host"
 cat > "$core/core.json" <<EOF
-{ "engine": "system", "version": "$version", "host": "neutron-wkwebview-host" }
+{ "engine": "system", "version": "$version", "host": "neutron-wkwebview-host", "bundleHost": true }
 EOF
 chmod -R a-w "$core"
 echo "$core"
