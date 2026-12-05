@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::BufWriter;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +32,11 @@ enum Input {
     Backend(Message),
     BackendClosed,
 }
+
+static PROTOCOL_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// How long a host gets to exit after its stdin closes before it is killed.
+const HOST_EXIT_GRACE: Duration = Duration::from_secs(10);
 
 /// Requests the launcher forwards from the backend to the host.
 const FORWARDED: &[&str] = &[
@@ -63,10 +69,22 @@ impl Peer {
         let stdin = child.stdin.take().map(BufWriter::new);
         let mut stdout = child.stdout.take().expect("piped stdout");
         thread::spawn(move || {
-            while let Ok(Some(map)) = protocol::read(&mut stdout) {
-                if let Some(m) = Message::parse(map) {
-                    if tx.send(wrap(m)).is_err() {
-                        return;
+            loop {
+                match protocol::read(&mut stdout) {
+                    Ok(Some(map)) => {
+                        if let Some(m) = Message::parse(map) {
+                            if tx.send(wrap(m)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        // A malformed or oversized frame ends the channel;
+                        // say so, and make the launcher exit non-zero.
+                        eprintln!("neutron: protocol error from {program}: {e}");
+                        PROTOCOL_ERROR.store(true, Ordering::Relaxed);
+                        break;
                     }
                 }
             }
@@ -211,7 +229,10 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
         let _ = b.child.wait();
     }
     host.close_stdin();
-    let status = host.child.wait().map_err(|e| e.to_string())?;
+    let status = wait_or_kill(&mut host.child, HOST_EXIT_GRACE).map_err(|e| e.to_string())?;
+    if PROTOCOL_ERROR.load(Ordering::Relaxed) {
+        return Ok(1);
+    }
     Ok(backend_failed.unwrap_or(status.code().unwrap_or(1)))
 }
 
@@ -355,6 +376,20 @@ impl Relay<'_> {
             Message::Event { .. } => {}
         }
     }
+}
+
+/// Waits for a child, killing it if it has not exited within `grace`.
+fn wait_or_kill(child: &mut Child, grace: Duration) -> std::io::Result<std::process::ExitStatus> {
+    let end = Instant::now() + grace;
+    while Instant::now() < end {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("neutron: the core host did not exit within {}s; killing it", grace.as_secs());
+    let _ = child.kill();
+    child.wait()
 }
 
 fn open_external(url: &str) -> Result<Value, Value> {

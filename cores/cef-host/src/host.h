@@ -35,6 +35,11 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
   // CefBrowserProcessHandler
   void OnContextInitialized() override;
   void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override;
+  // A second host started on the same profile must not make this one open
+  // an unmanaged browser window.
+  bool OnAlreadyRunningAppRelaunch(CefRefPtr<CefCommandLine>, const CefString&) override {
+    return true;
+  }
 
   // CefRenderProcessHandler
   void OnWebKitInitialized() override;
@@ -51,6 +56,7 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
 
  private:
   Settings renderer_settings_;
+  bool renderer_test_hooks_ = false;
   CefRefPtr<CefMessageRouterRendererSide> renderer_router_;
   IMPLEMENT_REFCOUNTING(App);
 };

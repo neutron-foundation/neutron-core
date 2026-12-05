@@ -24,6 +24,11 @@ const content = join(work, 'content')
 mkdirSync(join(content, 'sub'), { recursive: true })
 writeFileSync(join(work, 'secret.txt'), 'TOP SECRET')
 writeFileSync(join(content, 'sub', 'data.json'), '{"hello":"world"}')
+// Reports to its parent whether it got the bridge or the raw query function.
+writeFileSync(
+	join(content, 'sub', 'frame.html'),
+	`<!doctype html><script>parent.postMessage('frame:' + typeof window.neutron + ':' + typeof window.neutronQuery, '*')</script>`,
+)
 try {
 	symlinkSync(join(work, 'secret.txt'), join(content, 'escape.txt'))
 } catch {}
@@ -120,6 +125,18 @@ try {
 			`../: ${traversal.value}, encoded: ${traversal2.value}, symlink: ${symlink.value}, missing: ${missing.value}`,
 		)
 
+		// Waits for the first message from a child frame, or 'none'.
+		const frameReport = (src, sandbox) => `new Promise((resolve) => {
+			addEventListener('message', (e) => { if (String(e.data).startsWith('frame:')) resolve(String(e.data)) })
+			const f = document.createElement('iframe')
+			${sandbox ? `f.setAttribute('sandbox', ${JSON.stringify(sandbox)})` : ''}
+			f.src = ${JSON.stringify(src)}
+			document.body.appendChild(f)
+			setTimeout(() => resolve('none'), 3000)
+		})`
+		const sandboxed = await evaluate(app, frameReport('/sub/frame.html', 'allow-scripts'))
+		report(sandboxed.value === 'frame:undefined:undefined', 'a sandboxed frame on particle://app gets no bridge', sandboxed.value)
+
 		await request('webview.navigate', { windowId, url: foreign })
 		await waitEvent((m) => m.event === 'webview.loaded' && m.params.url.startsWith(foreign))
 		const bridge = await evaluate(foreign, `typeof window.neutron`)
@@ -136,6 +153,14 @@ try {
 
 		const popup = await evaluate(foreign, `String(window.open('about:blank'))`)
 		report(popup.value === 'null', 'page popups are blocked', popup.value)
+
+		const framed = await evaluate(foreign, frameReport('particle://app/sub/frame.html'))
+		report(!String(framed.value).includes('object') && !String(framed.value).includes('function'), 'a foreign page cannot frame particle://app with the bridge', framed.value)
+		const read = await evaluate(
+			foreign,
+			`fetch('particle://app/sub/data.json', { mode: 'no-cors' }).then((r) => r.type + ':' + r.status, () => 'blocked')`,
+		)
+		report(read.value === 'blocked' || String(read.value).startsWith('opaque'), 'a foreign page cannot read particle://app files', read.value)
 	} else {
 		report(null, 'page bridge, particle:// and origin checks', 'host has neither test-hooks nor devtools')
 	}

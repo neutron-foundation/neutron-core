@@ -1,5 +1,7 @@
 #include "host.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -14,6 +16,7 @@
 #include "include/cef_scheme.h"
 #include "include/cef_stream.h"
 #include "include/views/cef_browser_view.h"
+#include "include/views/cef_browser_view_delegate.h"
 #include "include/views/cef_window.h"
 #include "include/wrapper/cef_helpers.h"
 #include "include/wrapper/cef_stream_resource_handler.h"
@@ -23,6 +26,31 @@ namespace {
 
 constexpr char kParticleOrigin[] = "particle://app";
 constexpr int kProtocolVersion = 1;
+// Bridge requests must fit in one protocol frame with room for the envelope.
+constexpr size_t kMaxBridgeRequest = 8u * 1024 * 1024;
+// serde_json, on the controller side, refuses JSON nested deeper than 128.
+constexpr int kMaxDepth = 64;
+
+int Depth(CefRefPtr<CefValue> v, int limit) {
+  if (limit < 0)
+    return 0;
+  int best = 0;
+  if (v->GetType() == VTYPE_DICTIONARY) {
+    CefRefPtr<CefDictionaryValue> d = v->GetDictionary();
+    CefDictionaryValue::KeyList keys;
+    d->GetKeys(keys);
+    for (const CefString& k : keys)
+      best = std::max(best, Depth(d->GetValue(k), limit - 1));
+    return best + 1;
+  }
+  if (v->GetType() == VTYPE_LIST) {
+    CefRefPtr<CefListValue> l = v->GetList();
+    for (size_t i = 0; i < l->GetSize(); ++i)
+      best = std::max(best, Depth(l->GetValue(i), limit - 1));
+    return best + 1;
+  }
+  return 0;
+}
 
 // ---------------------------------------------------------------------------
 // Settings shared by every part of the browser process.
@@ -147,9 +175,11 @@ void QuitIfDone() {
 
 void Quit() {
   g_quitting = true;
+  // Force-close: a page's beforeunload handler must not keep the engine
+  // running after its controller is gone.
   for (auto& [id, entry] : g_windows)
-    if (entry.window)
-      entry.window->Close();
+    if (CefRefPtr<CefBrowser> browser = entry.view->GetBrowser())
+      browser->GetHost()->CloseBrowser(true);
   QuitIfDone();
 }
 
@@ -215,13 +245,21 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
     }
     // The origin check is the security boundary: the query function exists
     // in every frame, so pages that never got window.neutron can still call it.
+    // Every ancestor must be allowed too, so a foreign page cannot frame
+    // particle://app and drive the bridge through it.
     std::string url = frame->GetURL().ToString();
-    if (!g_settings.AllowsBridge(url)) {
-      callback->Failure(403, "denied");
+    for (CefRefPtr<CefFrame> f = frame; f; f = f->GetParent()) {
+      if (!g_settings.AllowsBridge(f->GetURL().ToString())) {
+        callback->Failure(403, "denied");
+        return true;
+      }
+    }
+    if (request.length() > kMaxBridgeRequest) {
+      callback->Failure(413, "request too large");
       return true;
     }
     CefRefPtr<CefValue> parsed = CefParseJSON(request, JSON_PARSER_RFC);
-    if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
+    if (!parsed || parsed->GetType() != VTYPE_DICTIONARY || Depth(parsed, kMaxDepth) > kMaxDepth) {
       callback->Failure(400, "bad request");
       return true;
     }
@@ -272,11 +310,25 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
 BridgeHandler g_bridge_handler;
 
 class Client : public CefClient,
+               public CefJSDialogHandler,
                public CefLifeSpanHandler,
                public CefLoadHandler,
                public CefRequestHandler {
  public:
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+
+  // CefJSDialogHandler. Once the host is quitting, a page's beforeunload
+  // handler must not keep the engine alive; leave without asking.
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser>,
+                            const CefString&,
+                            bool,
+                            CefRefPtr<CefJSDialogCallback> callback) override {
+    if (!g_quitting)
+      return false;
+    callback->Continue(true, CefString());
+    return true;
+  }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
 
@@ -325,13 +377,13 @@ class Client : public CefClient,
   }
 
   // CefRequestHandler
-  bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
-                      CefRefPtr<CefFrame> frame,
-                      CefRefPtr<CefRequest>,
-                      bool,
-                      bool) override {
+  // Subscriptions end when a new document starts loading. Cancelling them
+  // in OnBeforeBrowse would also drop them for navigations that never
+  // commit, such as 204 responses and downloads.
+  void OnLoadStart(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   TransitionType) override {
     g_router->OnBeforeBrowse(browser, frame);
-    return false;
   }
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                  TerminationStatus,
@@ -344,8 +396,19 @@ class Client : public CefClient,
   IMPLEMENT_REFCOUNTING(Client);
 };
 
+// Alloy style gives a bare web view: no Chrome tabs, shortcuts, or
+// browser windows that would bypass the Client and outlive the controller.
+class BrowserViewDelegate : public CefBrowserViewDelegate {
+ public:
+  cef_runtime_style_t GetBrowserRuntimeStyle() override { return CEF_RUNTIME_STYLE_ALLOY; }
+
+ private:
+  IMPLEMENT_REFCOUNTING(BrowserViewDelegate);
+};
+
 class WindowDelegate : public CefWindowDelegate {
  public:
+  cef_runtime_style_t GetWindowRuntimeStyle() override { return CEF_RUNTIME_STYLE_ALLOY; }
   WindowDelegate(int id, CefRefPtr<CefBrowserView> view, std::string title, int w, int h, bool show)
       : id_(id), view_(view), title_(std::move(title)), size_(w, h), show_(show) {}
 
@@ -367,6 +430,9 @@ class WindowDelegate : public CefWindowDelegate {
     Channel::Get()->Event("window.closed", params);
   }
   bool CanClose(CefRefPtr<CefWindow>) override {
+    // Quit force-closes browsers; asking again would show beforeunload.
+    if (g_quitting)
+      return true;
     CefRefPtr<CefBrowser> browser = view_ ? view_->GetBrowser() : nullptr;
     return browser ? browser->GetHost()->TryCloseBrowser() : true;
   }
@@ -441,7 +507,8 @@ void HandleRequest(int id, const std::string& method, Dict p) {
     int window_id = g_next_window++;
     CefBrowserSettings browser_settings;
     CefRefPtr<CefBrowserView> view = CefBrowserView::CreateBrowserView(
-        g_client, p->GetString("url"), browser_settings, nullptr, nullptr, nullptr);
+        g_client, p->GetString("url"), browser_settings, nullptr, nullptr,
+        new BrowserViewDelegate);
     g_windows[window_id].view = view;
     std::string title = p->GetType("title") == VTYPE_STRING ? p->GetString("title").ToString()
                                                             : g_settings.particle;
@@ -620,6 +687,7 @@ CefMessageRouterConfig RouterConfig() {
 
 void App::OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) {
   registrar->AddCustomScheme("particle", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+                                             CEF_SCHEME_OPTION_DISPLAY_ISOLATED |
                                              CEF_SCHEME_OPTION_CORS_ENABLED |
                                              CEF_SCHEME_OPTION_FETCH_ENABLED);
 }
@@ -657,6 +725,8 @@ void App::OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) {
   // Renderers need the particle ID and allowed origins to decide which
   // frames get window.neutron.
   command_line->AppendSwitchWithValue("neutron-particle", g_settings.particle);
+  if (g_test_hooks)
+    command_line->AppendSwitch("neutron-test-hooks");
   for (const std::string& origin : g_settings.allowed_origins)
     if (origin != kParticleOrigin)
       command_line->AppendSwitchWithValue("neutron-allow-origin", origin);
@@ -664,14 +734,24 @@ void App::OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) {
 
 void App::OnWebKitInitialized() {
   renderer_settings_ = Settings::FromCommandLine(CefCommandLine::GetGlobalCommandLine());
+  renderer_test_hooks_ = CefCommandLine::GetGlobalCommandLine()->HasSwitch("neutron-test-hooks");
   renderer_router_ = CefMessageRouterRendererSide::Create(RouterConfig());
 }
 
 void App::OnContextCreated(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefFrame> frame,
                            CefRefPtr<CefV8Context> context) {
-  renderer_router_->OnContextCreated(browser, frame, context);
-  if (!renderer_settings_.AllowsBridge(frame->GetURL().ToString()))
+  bool allowed = renderer_settings_.AllowsBridge(frame->GetURL().ToString());
+  // A sandboxed document keeps its URL but has an opaque origin; it must not
+  // reach the bridge even on an allowed URL.
+  CefRefPtr<CefV8Value> origin = context->GetGlobal()->GetValue("origin");
+  if (allowed && (!origin || !origin->IsString() || origin->GetStringValue() == "null"))
+    allowed = false;
+  // Test hooks report results through the query function from any main
+  // frame; the browser side still denies bridge calls from those frames.
+  if (allowed || (renderer_test_hooks_ && frame->IsMain()))
+    renderer_router_->OnContextCreated(browser, frame, context);
+  if (!allowed)
     return;
   std::string script = kBridgeScript;
   script.replace(script.find("%ID%"), 4, JSONString(renderer_settings_.particle));
