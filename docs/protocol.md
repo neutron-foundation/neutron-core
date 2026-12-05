@@ -55,6 +55,7 @@ The controller must not send requests before `core.hello`. It refuses to run a p
 | `webview.executeScript` | `windowId`, `script` | `{}`; runs in the main frame, result discarded |
 | `ipc.send` | `windowId`, `channel`, `payload` (any JSON) | `{}`; delivered to the page's `neutron.on(channel)` listeners if the page's origin is allowed, otherwise dropped |
 | `dialog.openFile` | `windowId`, optional `title`, `multiple` (false), `directory` (false) | `paths`: array of strings, empty when cancelled. Capability `dialog`. |
+| `menu.popup` | `windowId`, `menu`, optional `x`, `y` (0): the top left corner of the menu in the window's content, in CSS pixels | Answered when the menu closes: `id` of the chosen item, plus `checked` (its new state) for a checkbox, or `{}` when it was dismissed. A newer `menu.popup` dismisses one still open, and so does closing the window. `bad_params` for a malformed menu. Capability `menu`. |
 | `app.quit` | none | `{}`; the host closes every window and exits |
 
 The host also exits when its stdin reaches end of file, so a crashed controller never leaves an engine running.
@@ -83,6 +84,17 @@ interface Neutron {
 
 Payloads must be JSON-serializable.
 
+## Menus
+
+`menu` is an array of items, nested at most 4 deep and at most 256 items in all. Labels are shown as given.
+
+| Item | Fields |
+| --- | --- |
+| Normal | `id` (non-empty string), `label`, optional `enabled` (true) |
+| Checkbox | `type: "checkbox"`, `id`, `label`, optional `enabled`, `checked` (false) |
+| Separator | `type: "separator"` |
+| Submenu | `label`, `submenu` (array of items), optional `enabled` |
+
 ## `particle://app`
 
 `particle://app/<path>` serves `<content>/<path>`; `/` serves `index.html`. The scheme is standard, secure, and allows `fetch`. Paths are resolved after following symlinks, and anything that ends up outside the content directory returns 404, as does any missing file.
@@ -93,4 +105,4 @@ Payloads must be JSON-serializable.
 
 ## Backend channel
 
-A particle backend (Phase 2) talks to the launcher with the same framing over the backend's stdin and stdout, acting as a controller. The launcher forwards backend requests for `window.*`, `webview.*`, `ipc.send`, and `dialog.*` to the host, renumbering IDs, and forwards host requests and events to the backend. It answers `app.*`, `shell.*`, and `clipboard.*` itself; see `docs/backend-api.md`.
+A particle backend (Phase 2) talks to the launcher with the same framing over the backend's stdin and stdout, acting as a controller. The launcher forwards backend requests for `window.*`, `webview.*`, `ipc.send`, `dialog.*`, and `menu.*` to the host, renumbering IDs, and forwards host requests and events to the backend. It answers `app.*`, `shell.*`, and `clipboard.*` itself; see `docs/backend-api.md`.

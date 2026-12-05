@@ -165,10 +165,31 @@ try {
 		report(null, 'page bridge, particle:// and origin checks', 'host has neither test-hooks nor devtools')
 	}
 
+	// Menus are answered when they close, so without input the checks are:
+	// a newer popup dismisses an older one, and closing the window dismisses
+	// the one still open.
+	let openMenu = null
+	if (host.caps().includes('menu')) {
+		const bad = await request('menu.popup', { windowId, menu: [{ label: 'no id' }] })
+		report(bad.error?.code === 'bad_params', 'menu.popup refuses an item without an id', JSON.stringify(bad.error))
+		const menu = [{ id: 'a', label: 'A' }, { type: 'separator' }, { id: 'b', label: 'B', type: 'checkbox' }, { label: 'Sub', submenu: [{ id: 'c', label: 'C' }] }]
+		const first = request('menu.popup', { windowId, menu, x: 10, y: 10 })
+		await sleep(500)
+		openMenu = request('menu.popup', { windowId, menu, x: 20, y: 20 })
+		const dismissed = await first
+		report(dismissed.result && dismissed.result.id === undefined, 'a newer menu.popup dismisses the open one', JSON.stringify(dismissed))
+	} else {
+		report(null, 'menu.popup', 'host has no menu capability')
+	}
+
 	await request('window.setTitle', { windowId, title: 'Renamed' })
 	report((await request('window.close', { windowId })).result !== undefined, 'window.close succeeds')
 	const closed = await waitEvent((m) => m.event === 'window.closed' && m.params.windowId === windowId)
 	report(closed.params.windowId === windowId, 'window.closed fires after window.close')
+	if (openMenu) {
+		const gone = await openMenu
+		report(gone.result && gone.result.id === undefined, 'closing the window dismisses its open menu', JSON.stringify(gone))
+	}
 
 	// The host must exit when its controller goes away.
 	await request('window.create', { url: 'about:blank', show: false })

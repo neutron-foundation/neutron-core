@@ -50,6 +50,7 @@ const FORWARDED: &[&str] = &[
     "webview.executeScript",
     "ipc.send",
     "dialog.openFile",
+    "menu.popup",
 ];
 
 /// One side of a framed channel: a writer to the child plus a reader thread
