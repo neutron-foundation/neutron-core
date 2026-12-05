@@ -305,7 +305,7 @@ mod tests {
     fn installed(engine: &str, version: &str) -> InstalledCore {
         InstalledCore {
             dir: format!("/cores/{engine}-{version}").into(),
-            info: CoreInfo { engine: engine.into(), version: version.into(), host: "host".into(), capabilities: vec![] },
+            info: CoreInfo { engine: engine.into(), version: version.into(), host: "host".into(), ..Default::default() },
         }
     }
 

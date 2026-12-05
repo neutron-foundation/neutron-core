@@ -9,6 +9,8 @@ on:
     paths:
       - cores/webkitgtk-host/**
       - cores/wkwebview-host/**
+      - crates/neutron-launcher/**
+      - tests/e2e/mac-app.mjs
       - cores/webview2-host/**
       - tests/conformance/**
       - docs/protocol.md
@@ -81,9 +83,21 @@ jobs:
           node tests/conformance/run.mjs "$CORE/neutron-wkwebview-host" | tee result.txt
           node tests/conformance/storage-isolation.mjs "$CORE/neutron-wkwebview-host" | tee -a result.txt
           { echo '### macOS: WKWebView core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: A particle runs as its own app
+        run: |
+          cargo build --release -p neutron-cli
+          export NEUTRON_CORES="$RUNNER_TEMP/cores"
+          node_core=$(packaging/node-core.sh "$(which node)" "$RUNNER_TEMP/stage" | tail -1)
+          target/release/neutron cores install "$node_core"
+          node tests/e2e/mac-app.mjs target/release/neutron "$RUNNER_TEMP/particle-menu.png"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: macos-app-menu, path: "${{ runner.temp }}/app-menu.png", if-no-files-found: ignore }
+        with:
+          name: macos-app-menu
+          path: |
+            ${{ runner.temp }}/app-menu.png
+            ${{ runner.temp }}/particle-menu.png
+          if-no-files-found: ignore
 
   webview2:
     runs-on: windows-2025

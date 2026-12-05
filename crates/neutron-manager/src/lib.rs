@@ -8,6 +8,9 @@
 //! ```
 //!
 //! `host` is the core host executable, relative to the core directory.
+//! `"bundleHost": true` says the host is one self-contained file that may be
+//! copied out of the core, as the macOS launcher does to give each particle
+//! its own app bundle.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -16,7 +19,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CoreInfo {
     pub engine: String,
     pub version: String,
@@ -24,6 +28,9 @@ pub struct CoreInfo {
     /// Protocol capabilities the core reports, recorded at install time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// The host may be copied out of the core into a particle's app bundle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bundle_host: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
