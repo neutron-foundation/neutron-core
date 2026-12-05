@@ -1,0 +1,662 @@
+#include "host.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <set>
+
+#include "channel.h"
+#include "include/cef_browser.h"
+#include "include/cef_command_line.h"
+#include "include/cef_parser.h"
+#include "include/cef_scheme.h"
+#include "include/cef_stream.h"
+#include "include/views/cef_browser_view.h"
+#include "include/views/cef_window.h"
+#include "include/wrapper/cef_helpers.h"
+#include "include/wrapper/cef_stream_resource_handler.h"
+
+namespace neutron {
+namespace {
+
+constexpr char kParticleOrigin[] = "particle://app";
+constexpr int kProtocolVersion = 1;
+
+// ---------------------------------------------------------------------------
+// Settings shared by every part of the browser process.
+
+Settings g_settings;
+
+// Every value of a repeatable switch. CefCommandLine::GetSwitches keeps only
+// the last one, so read argv directly.
+std::vector<std::string> SwitchValues(CefRefPtr<CefCommandLine> command_line,
+                                      const std::string& name) {
+  std::vector<CefString> argv;
+  command_line->GetArgv(argv);
+  std::vector<std::string> out;
+  const std::string prefix = "--" + name + "=";
+  for (const CefString& arg : argv) {
+    std::string s = arg.ToString();
+    if (s.rfind(prefix, 0) == 0)
+      out.push_back(s.substr(prefix.size()));
+  }
+  return out;
+}
+
+std::string JSONString(const std::string& s) {
+  CefRefPtr<CefValue> value = CefValue::Create();
+  value->SetString(s);
+  return ToJSON(value);
+}
+
+// ---------------------------------------------------------------------------
+// particle://app serves the particle's content directory.
+
+CefRefPtr<CefResourceHandler> NotFound() {
+  const char body[] = "Not found";
+  CefRefPtr<CefStreamReader> reader =
+      CefStreamReader::CreateForData(const_cast<char*>(body), sizeof(body) - 1);
+  return new CefStreamResourceHandler(404, "Not Found", "text/plain", {}, reader);
+}
+
+class ContentSchemeFactory : public CefSchemeHandlerFactory {
+ public:
+  explicit ContentSchemeFactory(std::filesystem::path root) : root_(std::move(root)) {}
+
+  CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>,
+                                       CefRefPtr<CefFrame>,
+                                       const CefString&,
+                                       CefRefPtr<CefRequest> request) override {
+    namespace fs = std::filesystem;
+    CefURLParts parts;
+    if (!CefParseURL(request->GetURL(), parts))
+      return NotFound();
+    std::string path = CefURIDecode(CefString(&parts.path), true,
+                                    static_cast<cef_uri_unescape_rule_t>(
+                                        UU_SPACES | UU_URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS))
+                           .ToString();
+    if (path.empty() || path == "/")
+      path = "/index.html";
+    if (path.find('\0') != std::string::npos)
+      return NotFound();
+
+    // Resolve symlinks, then require the result to stay inside the root.
+    std::error_code ec;
+    fs::path file = fs::canonical(root_ / fs::u8path(path.substr(1)), ec);
+    if (ec || !fs::is_regular_file(file, ec))
+      return NotFound();
+    fs::path rel = file.lexically_relative(root_);
+    if (rel.empty() || *rel.begin() == "..")
+      return NotFound();
+
+    std::string ext = file.extension().string();
+    std::string mime =
+        ext.size() > 1 ? CefGetMimeType(ext.substr(1)).ToString() : std::string();
+    if (mime.empty())
+      mime = "application/octet-stream";
+    CefRefPtr<CefStreamReader> reader = CefStreamReader::CreateForFile(file.string());
+    if (!reader)
+      return NotFound();
+    return new CefStreamResourceHandler(mime, reader);
+  }
+
+ private:
+  std::filesystem::path root_;
+  IMPLEMENT_REFCOUNTING(ContentSchemeFactory);
+};
+
+// ---------------------------------------------------------------------------
+// Windows, browsers, and the page bridge. Everything below runs on the UI
+// thread.
+
+class Client;
+CefRefPtr<Client> g_client;
+CefRefPtr<CefMessageRouterBrowserSide> g_router;
+
+struct WindowEntry {
+  CefRefPtr<CefBrowserView> view;
+  CefRefPtr<CefWindow> window;  // set once the window exists
+};
+std::map<int, WindowEntry> g_windows;
+int g_next_window = 1;
+int g_open_browsers = 0;
+bool g_quitting = false;
+
+CefRefPtr<CefBrowser> BrowserFor(int window_id) {
+  auto it = g_windows.find(window_id);
+  return it == g_windows.end() ? nullptr : it->second.view->GetBrowser();
+}
+
+int WindowIdFor(CefRefPtr<CefBrowser> browser) {
+  for (auto& [id, entry] : g_windows) {
+    CefRefPtr<CefBrowser> b = entry.view->GetBrowser();
+    if (b && b->IsSame(browser))
+      return id;
+  }
+  return 0;
+}
+
+void QuitIfDone() {
+  if (g_quitting && g_open_browsers == 0)
+    CefQuitMessageLoop();
+}
+
+void Quit() {
+  g_quitting = true;
+  for (auto& [id, entry] : g_windows)
+    if (entry.window)
+      entry.window->Close();
+  QuitIfDone();
+}
+
+// Persistent bridge subscriptions, which carry ipc.send to pages.
+struct Subscription {
+  int browser_id;
+  CefRefPtr<CefMessageRouterBrowserSide::Callback> callback;
+};
+std::map<int64_t, Subscription> g_subscriptions;
+
+class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
+ public:
+  bool OnQuery(CefRefPtr<CefBrowser> browser,
+               CefRefPtr<CefFrame> frame,
+               int64_t query_id,
+               const CefString& request,
+               bool persistent,
+               CefRefPtr<Callback> callback) override {
+    // The origin check is the security boundary: the query function exists
+    // in every frame, so pages that never got window.neutron can still call it.
+    std::string url = frame->GetURL().ToString();
+    if (!g_settings.AllowsBridge(url)) {
+      callback->Failure(403, "denied");
+      return true;
+    }
+    CefRefPtr<CefValue> parsed = CefParseJSON(request, JSON_PARSER_RFC);
+    if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
+      callback->Failure(400, "bad request");
+      return true;
+    }
+    Dict message = parsed->GetDictionary();
+    std::string type = message->GetString("type").ToString();
+    int window_id = WindowIdFor(browser);
+
+    if (type == "subscribe" && persistent) {
+      g_subscriptions[query_id] = {browser->GetIdentifier(), callback};
+      return true;
+    }
+    if (type != "invoke" && type != "send") {
+      callback->Failure(400, "bad request");
+      return true;
+    }
+    Dict params = NewDict();
+    params->SetInt("windowId", window_id);
+    params->SetString("channel", message->GetString("channel"));
+    params->SetValue("payload", message->HasKey("payload") ? message->GetValue("payload")
+                                                          : CefValue::Create());
+    params->SetString("origin", OriginOf(url));
+
+    if (type == "send") {
+      Channel::Get()->Event("ipc.message", params);
+      callback->Success("");
+      return true;
+    }
+    Channel::Get()->Request("ipc.invoke", params, [callback](Dict response) {
+      if (response->GetType("result") == VTYPE_DICTIONARY) {
+        Dict result = response->GetDictionary("result");
+        callback->Success(ToJSON(result->HasKey("value") ? result->GetValue("value")
+                                                         : CefValue::Create()));
+      } else {
+        Dict error = response->GetType("error") == VTYPE_DICTIONARY
+                         ? response->GetDictionary("error")
+                         : NewDict();
+        std::string text = error->GetString("message").ToString();
+        callback->Failure(500, text.empty() ? "invoke failed" : text);
+      }
+    });
+    return true;
+  }
+
+  void OnQueryCanceled(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int64_t query_id) override {
+    g_subscriptions.erase(query_id);
+  }
+};
+BridgeHandler g_bridge_handler;
+
+class Client : public CefClient,
+               public CefLifeSpanHandler,
+               public CefLoadHandler,
+               public CefRequestHandler {
+ public:
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
+                                CefRefPtr<CefFrame> frame,
+                                CefProcessId source,
+                                CefRefPtr<CefProcessMessage> message) override {
+    return g_router->OnProcessMessageReceived(browser, frame, source, message);
+  }
+
+  // CefLifeSpanHandler
+  bool OnBeforePopup(CefRefPtr<CefBrowser>,
+                     CefRefPtr<CefFrame>,
+                     int,
+                     const CefString&,
+                     const CefString&,
+                     CefLifeSpanHandler::WindowOpenDisposition,
+                     bool,
+                     const CefPopupFeatures&,
+                     CefWindowInfo&,
+                     CefRefPtr<CefClient>&,
+                     CefBrowserSettings&,
+                     CefRefPtr<CefDictionaryValue>&,
+                     bool*) override {
+    // Particles open windows through window.create; page popups are blocked.
+    return true;
+  }
+  void OnAfterCreated(CefRefPtr<CefBrowser>) override { ++g_open_browsers; }
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    g_router->OnBeforeClose(browser);
+    for (auto it = g_subscriptions.begin(); it != g_subscriptions.end();)
+      it = it->second.browser_id == browser->GetIdentifier() ? g_subscriptions.erase(it)
+                                                             : std::next(it);
+    --g_open_browsers;
+    QuitIfDone();
+  }
+
+  // CefLoadHandler
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int) override {
+    if (!frame->IsMain())
+      return;
+    Dict params = NewDict();
+    params->SetInt("windowId", WindowIdFor(browser));
+    params->SetString("url", frame->GetURL());
+    Channel::Get()->Event("webview.loaded", params);
+  }
+
+  // CefRequestHandler
+  bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
+                      CefRefPtr<CefFrame> frame,
+                      CefRefPtr<CefRequest>,
+                      bool,
+                      bool) override {
+    g_router->OnBeforeBrowse(browser, frame);
+    return false;
+  }
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
+                                 TerminationStatus,
+                                 int,
+                                 const CefString&) override {
+    g_router->OnRenderProcessTerminated(browser);
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(Client);
+};
+
+class WindowDelegate : public CefWindowDelegate {
+ public:
+  WindowDelegate(int id, CefRefPtr<CefBrowserView> view, std::string title, int w, int h, bool show)
+      : id_(id), view_(view), title_(std::move(title)), size_(w, h), show_(show) {}
+
+  void OnWindowCreated(CefRefPtr<CefWindow> window) override {
+    g_windows[id_].window = window;
+    window->AddChildView(view_);
+    window->SetTitle(title_);
+    if (show_) {
+      window->CenterWindow(size_);
+      window->Show();
+      view_->RequestFocus();
+    }
+  }
+  void OnWindowDestroyed(CefRefPtr<CefWindow>) override {
+    g_windows.erase(id_);
+    view_ = nullptr;
+    Dict params = NewDict();
+    params->SetInt("windowId", id_);
+    Channel::Get()->Event("window.closed", params);
+  }
+  bool CanClose(CefRefPtr<CefWindow>) override {
+    CefRefPtr<CefBrowser> browser = view_ ? view_->GetBrowser() : nullptr;
+    return browser ? browser->GetHost()->TryCloseBrowser() : true;
+  }
+  CefSize GetPreferredSize(CefRefPtr<CefView>) override { return size_; }
+#if defined(__linux__)
+  // Desktop files match windows by WM_CLASS on X11 and app_id on Wayland.
+  bool GetLinuxWindowProperties(CefRefPtr<CefWindow>, CefLinuxWindowProperties& props) override {
+    CefString(&props.wayland_app_id) = g_settings.particle;
+    CefString(&props.wm_class_class) = g_settings.particle;
+    CefString(&props.wm_class_name) = g_settings.particle;
+    return true;
+  }
+#endif
+
+ private:
+  int id_;
+  CefRefPtr<CefBrowserView> view_;
+  std::string title_;
+  CefSize size_;
+  bool show_;
+  IMPLEMENT_REFCOUNTING(WindowDelegate);
+};
+
+class FileDialogCallback : public CefRunFileDialogCallback {
+ public:
+  explicit FileDialogCallback(int id) : id_(id) {}
+  void OnFileDialogDismissed(const std::vector<CefString>& paths) override {
+    CefRefPtr<CefListValue> list = CefListValue::Create();
+    for (size_t i = 0; i < paths.size(); ++i)
+      list->SetString(i, paths[i]);
+    Dict result = NewDict();
+    result->SetList("paths", list);
+    Channel::Get()->Respond(id_, result);
+  }
+
+ private:
+  int id_;
+  IMPLEMENT_REFCOUNTING(FileDialogCallback);
+};
+
+// ---------------------------------------------------------------------------
+// Controller requests.
+
+void HandleRequest(int id, const std::string& method, Dict p) {
+  Channel* ch = Channel::Get();
+  auto need_browser = [&](CefRefPtr<CefBrowser>& out) {
+    if (p->GetType("windowId") != VTYPE_INT) {
+      ch->Fail(id, "bad_params", "windowId is required");
+      return false;
+    }
+    out = BrowserFor(p->GetInt("windowId"));
+    if (!out)
+      ch->Fail(id, "no_window", "no such window");
+    return out != nullptr;
+  };
+  auto int_or = [&](const char* key, int fallback) {
+    return p->GetType(key) == VTYPE_INT ? p->GetInt(key) : fallback;
+  };
+  auto bool_or = [&](const char* key, bool fallback) {
+    return p->GetType(key) == VTYPE_BOOL ? p->GetBool(key) : fallback;
+  };
+
+  if (method == "window.create") {
+    if (p->GetType("url") != VTYPE_STRING) {
+      ch->Fail(id, "bad_params", "url is required");
+      return;
+    }
+    if (g_quitting) {
+      ch->Fail(id, "denied", "the host is quitting");
+      return;
+    }
+    int window_id = g_next_window++;
+    CefBrowserSettings browser_settings;
+    CefRefPtr<CefBrowserView> view = CefBrowserView::CreateBrowserView(
+        g_client, p->GetString("url"), browser_settings, nullptr, nullptr, nullptr);
+    g_windows[window_id].view = view;
+    std::string title = p->GetType("title") == VTYPE_STRING ? p->GetString("title").ToString()
+                                                            : g_settings.particle;
+    CefWindow::CreateTopLevelWindow(new WindowDelegate(window_id, view, title,
+                                                       int_or("width", 800),
+                                                       int_or("height", 600),
+                                                       bool_or("show", true)));
+    Dict result = NewDict();
+    result->SetInt("windowId", window_id);
+    ch->Respond(id, result);
+    return;
+  }
+
+  if (method == "app.quit") {
+    ch->Respond(id, nullptr);
+    Quit();
+    return;
+  }
+
+  CefRefPtr<CefBrowser> browser;
+  if (method == "window.close" || method == "window.setTitle" || method == "window.focus") {
+    if (!need_browser(browser))
+      return;
+    CefRefPtr<CefWindow> window = g_windows[p->GetInt("windowId")].window;
+    if (window) {
+      if (method == "window.close")
+        window->Close();
+      else if (method == "window.setTitle")
+        window->SetTitle(p->GetString("title"));
+      else
+        window->Activate();
+    }
+    ch->Respond(id, nullptr);
+  } else if (method == "webview.navigate") {
+    if (!need_browser(browser))
+      return;
+    browser->GetMainFrame()->LoadURL(p->GetString("url"));
+    ch->Respond(id, nullptr);
+  } else if (method == "webview.executeScript") {
+    if (!need_browser(browser))
+      return;
+    CefRefPtr<CefFrame> frame = browser->GetMainFrame();
+    frame->ExecuteJavaScript(p->GetString("script"), frame->GetURL(), 0);
+    ch->Respond(id, nullptr);
+  } else if (method == "ipc.send") {
+    if (!need_browser(browser))
+      return;
+    Dict message = NewDict();
+    message->SetString("channel", p->GetString("channel"));
+    message->SetValue("payload",
+                      p->HasKey("payload") ? p->GetValue("payload") : CefValue::Create());
+    CefRefPtr<CefValue> value = CefValue::Create();
+    value->SetDictionary(message);
+    std::string json = ToJSON(value);
+    // Subscriptions exist only in frames that passed the origin check, but
+    // the main frame may have navigated since; check again before delivery.
+    if (g_settings.AllowsBridge(browser->GetMainFrame()->GetURL().ToString()))
+      for (auto& [query, sub] : g_subscriptions)
+        if (sub.browser_id == browser->GetIdentifier())
+          sub.callback->Success(json);
+    ch->Respond(id, nullptr);
+  } else if (method == "dialog.openFile") {
+    if (!need_browser(browser))
+      return;
+    auto mode = bool_or("directory", false) ? FILE_DIALOG_OPEN_FOLDER
+                : bool_or("multiple", false) ? FILE_DIALOG_OPEN_MULTIPLE
+                                             : FILE_DIALOG_OPEN;
+    browser->GetHost()->RunFileDialog(mode, p->GetString("title"), CefString(), {},
+                                      new FileDialogCallback(id));
+  } else {
+    ch->Fail(id, "unknown_method", method);
+  }
+}
+
+// The page bridge, evaluated in frames whose origin is allowed. The query
+// functions come from CefMessageRouterRendererSide.
+constexpr char kBridgeScript[] = R"JS((function (q, id) {
+  const listeners = new Map();
+  let subscribed = false;
+  const norm = (v) => (v === undefined ? null : v);
+  const call = (msg) => new Promise((resolve, reject) => q({
+    request: JSON.stringify(msg), persistent: false,
+    onSuccess: (r) => resolve(r === '' ? undefined : JSON.parse(r)),
+    onFailure: (code, message) => reject(new Error(message)),
+  }));
+  const subscribe = () => {
+    if (subscribed) return;
+    subscribed = true;
+    q({
+      request: JSON.stringify({ type: 'subscribe' }), persistent: true,
+      onSuccess: (r) => {
+        const m = JSON.parse(r);
+        for (const l of [...(listeners.get(m.channel) || [])]) {
+          try { l(m.payload); } catch (e) { setTimeout(() => { throw e; }); }
+        }
+      },
+      onFailure: () => {},
+    });
+  };
+  const neutron = Object.freeze({
+    invoke: (channel, payload) => call({ type: 'invoke', channel: String(channel), payload: norm(payload) }),
+    send: (channel, payload) => { call({ type: 'send', channel: String(channel), payload: norm(payload) }).catch(() => {}); },
+    on: (channel, listener) => {
+      if (typeof listener !== 'function') throw new TypeError('listener must be a function');
+      subscribe();
+      channel = String(channel);
+      if (!listeners.has(channel)) listeners.set(channel, new Set());
+      listeners.get(channel).add(listener);
+      return () => { listeners.get(channel).delete(listener); };
+    },
+    particle: Object.freeze({ id }),
+  });
+  Object.defineProperty(window, 'neutron', { value: neutron, enumerable: true });
+})(window.neutronQuery, %ID%);)JS";
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+
+std::string OriginOf(const std::string& url) {
+  CefURLParts parts;
+  if (!CefParseURL(url, parts))
+    return "";
+  std::string scheme = CefString(&parts.scheme).ToString();
+  std::string host = CefString(&parts.host).ToString();
+  if (scheme.empty() || host.empty())
+    return "";
+  std::string origin = scheme + "://" + host;
+  std::string port = CefString(&parts.port).ToString();
+  if (!port.empty())
+    origin += ":" + port;
+  return origin;
+}
+
+bool Settings::AllowsBridge(const std::string& url) const {
+  std::string origin = OriginOf(url);
+  if (origin.empty())
+    return false;
+  for (const std::string& allowed : allowed_origins)
+    if (origin == allowed)
+      return true;
+  return false;
+}
+
+Settings Settings::FromCommandLine(CefRefPtr<CefCommandLine> command_line) {
+  Settings s;
+  s.particle = command_line->GetSwitchValue("neutron-particle").ToString();
+  s.content = command_line->GetSwitchValue("neutron-content").ToString();
+  s.allowed_origins.push_back(kParticleOrigin);
+  for (const std::string& origin : SwitchValues(command_line, "neutron-allow-origin")) {
+    // Store the normalized origin so "https://a.com/" matches "https://a.com".
+    std::string normalized = OriginOf(origin);
+    if (!normalized.empty())
+      s.allowed_origins.push_back(normalized);
+  }
+  return s;
+}
+
+CefMessageRouterConfig RouterConfig() {
+  CefMessageRouterConfig config;
+  config.js_query_function = "neutronQuery";
+  config.js_cancel_function = "neutronQueryCancel";
+  return config;
+}
+
+void App::OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) {
+  registrar->AddCustomScheme("particle", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+                                             CEF_SCHEME_OPTION_CORS_ENABLED |
+                                             CEF_SCHEME_OPTION_FETCH_ENABLED);
+}
+
+void App::OnContextInitialized() {
+  CEF_REQUIRE_UI_THREAD();
+  if (!g_settings.content.empty()) {
+    std::error_code ec;
+    std::filesystem::path root =
+        std::filesystem::canonical(std::filesystem::u8path(g_settings.content), ec);
+    if (!ec)
+      CefRegisterSchemeHandlerFactory("particle", "app", new ContentSchemeFactory(root));
+  }
+  g_client = new Client;
+  g_router = CefMessageRouterBrowserSide::Create(RouterConfig());
+  g_router->AddHandler(&g_bridge_handler, false);
+
+  Channel::Get()->Start(HandleRequest, [] { Quit(); });
+
+  CefRefPtr<CefListValue> caps = CefListValue::Create();
+  const char* names[] = {"window", "webview", "ipc", "dialog", "devtools"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+    caps->SetString(i, names[i]);
+  Dict hello = NewDict();
+  hello->SetInt("protocol", kProtocolVersion);
+  hello->SetString("engine", "chromium");
+  hello->SetString("engineVersion", NEUTRON_CHROMIUM_VERSION);
+  hello->SetList("capabilities", caps);
+  Channel::Get()->Event("core.hello", hello);
+}
+
+void App::OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) {
+  // Renderers need the particle ID and allowed origins to decide which
+  // frames get window.neutron.
+  command_line->AppendSwitchWithValue("neutron-particle", g_settings.particle);
+  for (const std::string& origin : g_settings.allowed_origins)
+    if (origin != kParticleOrigin)
+      command_line->AppendSwitchWithValue("neutron-allow-origin", origin);
+}
+
+void App::OnWebKitInitialized() {
+  renderer_settings_ = Settings::FromCommandLine(CefCommandLine::GetGlobalCommandLine());
+  renderer_router_ = CefMessageRouterRendererSide::Create(RouterConfig());
+}
+
+void App::OnContextCreated(CefRefPtr<CefBrowser> browser,
+                           CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefV8Context> context) {
+  renderer_router_->OnContextCreated(browser, frame, context);
+  if (!renderer_settings_.AllowsBridge(frame->GetURL().ToString()))
+    return;
+  std::string script = kBridgeScript;
+  script.replace(script.find("%ID%"), 4, JSONString(renderer_settings_.particle));
+  CefRefPtr<CefV8Value> retval;
+  CefRefPtr<CefV8Exception> exception;
+  context->Enter();
+  context->Eval(script, "neutron://bridge.js", 1, retval, exception);
+  context->Exit();
+}
+
+void App::OnContextReleased(CefRefPtr<CefBrowser> browser,
+                            CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefV8Context> context) {
+  renderer_router_->OnContextReleased(browser, frame, context);
+}
+
+bool App::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
+                                   CefRefPtr<CefFrame> frame,
+                                   CefProcessId source,
+                                   CefRefPtr<CefProcessMessage> message) {
+  return renderer_router_->OnProcessMessageReceived(browser, frame, source, message);
+}
+
+int RunBrowser(const CefMainArgs& main_args,
+               CefRefPtr<CefCommandLine> command_line,
+               CefSettings& settings,
+               CefRefPtr<App> app) {
+  std::string profile = command_line->GetSwitchValue("neutron-profile").ToString();
+  if (profile.empty())
+    return 2;
+  g_settings = Settings::FromCommandLine(command_line);
+  Channel::Open();
+
+  CefString(&settings.root_cache_path) = profile;
+  CefString(&settings.cache_path) = profile;
+  std::string port = command_line->GetSwitchValue("neutron-debug-port").ToString();
+  if (!port.empty())
+    settings.remote_debugging_port = std::atoi(port.c_str());
+
+  if (!CefInitialize(main_args, settings, app, nullptr))
+    return CefGetExitCode();
+  CefRunMessageLoop();
+  g_router = nullptr;
+  g_client = nullptr;
+  CefShutdown();
+  return 0;
+}
+
+}  // namespace neutron

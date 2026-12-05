@@ -1,0 +1,92 @@
+# Core protocol, version 1
+
+The contract between a **core host** (the process that wraps a web engine) and its **controller** (the Neutron launcher, which may relay to a particle backend). Every core host, whatever engine it wraps, implements this protocol, so particles do not depend on the engine they get.
+
+## Transport
+
+The controller starts the core host with its stdin and stdout connected to pipes; those pipes carry the protocol. stderr stays free for logs.
+
+A core host must move the protocol pipes off file descriptors 0 and 1 (on Windows, off the standard handles) before starting the engine, and point 0 at the null device and 1 at stderr. Engines start child processes that inherit the standard streams, and their output must never reach the protocol channel.
+
+## Framing
+
+Each message is a 4-byte little-endian unsigned length `N` followed by `N` bytes of UTF-8 JSON encoding one object. `N` must be at most 16 MiB; a receiver closes the channel on a larger frame or invalid JSON.
+
+## Messages
+
+| Kind | Shape |
+| --- | --- |
+| Request | `{"id": 7, "method": "window.create", "params": {...}}` |
+| Success response | `{"id": 7, "result": {...}}` |
+| Error response | `{"id": 7, "error": {"code": "no_window", "message": "..."}}` |
+| Event | `{"event": "window.closed", "params": {...}}` |
+
+Each side numbers its own requests with positive integers; `id` values from the two directions are independent. Every request gets exactly one response. `params` and `result` are always objects (possibly empty). Unknown fields are ignored. Error codes: `unknown_method`, `bad_params`, `no_window`, `no_handler`, `denied`, `unsupported`, `internal`.
+
+## Startup
+
+The controller passes per-particle settings on the command line, because some must be known before the engine starts:
+
+| Switch | Meaning |
+| --- | --- |
+| `--neutron-particle=<id>` | Particle ID, such as `com.example.chat`. Used for the window class (Linux), AppUserModelID (Windows), and profile. |
+| `--neutron-profile=<dir>` | The particle's own user-data directory. Required. |
+| `--neutron-content=<dir>` | Directory served as `particle://app/`. Optional. |
+| `--neutron-allow-origin=<origin>` | Extra origin that gets the page bridge, such as `https://app.example.com`. Repeatable. `particle://app` always gets it. |
+| `--neutron-debug-port=<port>` | Remote debugging port, for tests and dev mode. Optional. |
+
+When the host is ready to accept requests it sends the event `core.hello`:
+
+```json
+{"event": "core.hello", "params": {"protocol": 1, "engine": "chromium", "engineVersion": "156.0.8078.129", "capabilities": ["window", "webview", "ipc", "dialog", "devtools"]}}
+```
+
+The controller must not send requests before `core.hello`. It refuses to run a particle whose required capabilities are missing.
+
+## Controller to host
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `window.create` | `url`, optional `title`, `width` (800), `height` (600), `show` (true) | `windowId` (integer, unique for the host's lifetime) |
+| `window.close` | `windowId` | `{}` |
+| `window.setTitle` | `windowId`, `title` | `{}` |
+| `window.focus` | `windowId` | `{}` |
+| `webview.navigate` | `windowId`, `url` | `{}` |
+| `webview.executeScript` | `windowId`, `script` | `{}`; runs in the main frame, result discarded |
+| `ipc.send` | `windowId`, `channel`, `payload` (any JSON) | `{}`; delivered to the page's `neutron.on(channel)` listeners if the page's origin is allowed, otherwise dropped |
+| `dialog.openFile` | `windowId`, optional `title`, `multiple` (false), `directory` (false) | `paths`: array of strings, empty when cancelled. Capability `dialog`. |
+| `app.quit` | none | `{}`; the host closes every window and exits |
+
+The host also exits when its stdin reaches end of file, so a crashed controller never leaves an engine running.
+
+## Host to controller
+
+| Message | Params | Notes |
+| --- | --- | --- |
+| Request `ipc.invoke` | `windowId`, `channel`, `payload`, `origin` | From the page's `neutron.invoke`. The result's `value` resolves the page's promise; an error response rejects it with the error message. |
+| Event `ipc.message` | `windowId`, `channel`, `payload`, `origin` | From the page's `neutron.send`. |
+| Event `webview.loaded` | `windowId`, `url` | Main frame finished loading. |
+| Event `window.closed` | `windowId` | The window is gone. The controller decides whether to quit. |
+
+## Page bridge
+
+Pages whose origin is `particle://app` or an allowed origin get `window.neutron`. Other pages get nothing, and the host rejects their bridge calls even if they forge them.
+
+```ts
+interface Neutron {
+  invoke(channel: string, payload?: unknown): Promise<unknown>
+  send(channel: string, payload?: unknown): void
+  on(channel: string, listener: (payload: unknown) => void): () => void // returns unsubscribe
+  readonly particle: { id: string }
+}
+```
+
+Payloads must be JSON-serializable.
+
+## `particle://app`
+
+`particle://app/<path>` serves `<content>/<path>`; `/` serves `index.html`. The scheme is standard, secure, and allows `fetch`. Paths are resolved after following symlinks, and anything that ends up outside the content directory returns 404, as does any missing file.
+
+## Backend channel
+
+A particle backend (Phase 2) talks to the launcher with the same framing over the backend's stdin and stdout, acting as a controller. The launcher forwards backend requests for `window.*`, `webview.*`, `ipc.send`, and `dialog.*` to the host, renumbering IDs, and forwards host requests and events to the backend. It answers `app.*`, `shell.*`, and `clipboard.*` itself; see `docs/backend-api.md`.
