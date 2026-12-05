@@ -100,6 +100,8 @@ fn info_plist(particle: &Particle, exe: &str) -> String {
 mod tests {
     use super::*;
 
+    // Unix only: the names it tries are fine on macOS but not on Windows.
+    #[cfg(unix)]
     #[test]
     fn keeps_one_bundle_per_particle_named_after_it() {
         let dir = std::env::temp_dir().join(format!("neutron-bundle-test-{}", std::process::id()));
@@ -117,11 +119,8 @@ mod tests {
         let plist = fs::read_to_string(apps.join("Chat & <Co>.app/Contents/Info.plist")).unwrap();
         assert!(plist.contains("<key>CFBundleName</key>\n\t<string>Chat &amp; &lt;Co&gt;</string>"), "{plist}");
         assert!(plist.contains("<string>com.example.chat</string>"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
 
         // A new core version replaces the copy; a rename replaces the bundle.
         fs::write(&host, b"host v2").unwrap();
