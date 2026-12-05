@@ -5,6 +5,9 @@
 //!   neutron cores install <prepared core dir> [--root DIR]
 //!   neutron cores remove <engine>-<version>
 //!   neutron resolve <particle dir>
+//!   neutron build <particle dir> [--out DIR]
+
+mod build;
 
 use neutron_launcher::{particle::Particle, resolve_core, resolve_runtime, run, Options};
 use neutron_manager::Store;
@@ -44,6 +47,15 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             }
             run(&particle, &core, runtime.as_ref(), &options)
         }
+        ["build", dir, rest @ ..] => {
+            let out = match rest {
+                ["--out", o] => PathBuf::from(o),
+                [] => PathBuf::from("dist"),
+                _ => return Err("usage: neutron build <dir> [--out DIR]".into()),
+            };
+            println!("{}", build::build(&PathBuf::from(dir), &out)?.display());
+            Ok(0)
+        }
         ["resolve", dir] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
             let core = resolve_core(&particle, &store)?;
@@ -75,6 +87,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             store.remove(&core).map_err(|e| e.to_string())?;
             Ok(0)
         }
-        _ => Err("usage: neutron run <dir> | resolve <dir> | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version>".into()),
+        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version>".into()),
     }
 }
