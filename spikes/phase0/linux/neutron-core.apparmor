@@ -1,0 +1,12 @@
+# Lets Neutron's Chromium core host create the user namespaces its sandbox
+# needs on systems that restrict them, such as Ubuntu 24.04. Same approach
+# Ubuntu uses for Chrome and other Electron apps in /etc/apparmor.d.
+# check-sandbox.sh replaces @CORES@ with the cores directory.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile neutron-core @CORES@/*/neutron-core-host flags=(unconfined) {
+  userns,
+
+  include if exists <local/neutron-core>
+}

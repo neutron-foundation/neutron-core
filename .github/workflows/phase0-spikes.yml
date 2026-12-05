@@ -1,0 +1,109 @@
+# Phase 0 spikes: run two particles from one shared Chromium core on each OS,
+# plus the Linux sandbox and macOS library validation checks.
+# See spikes/phase0/README.md.
+name: Phase 0 spikes
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - spikes/phase0/**
+      - .github/workflows/phase0-spikes.yml
+
+env:
+  CEF_VERSION: 156.0.34+g69a489b+chromium-156.0.8078.129
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Install build and display tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build xvfb xauth x11-utils xdotool \
+            libnss3 libgbm1 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 \
+            libasound2t64 libgtk-3-0t64 libcups2t64 libxshmfence1
+      - name: Download CEF
+        run: |
+          curl -sSL "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION//+/%2B}_linux64_minimal.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "CEF_DIR=$RUNNER_TEMP/cef_binary_${CEF_VERSION}_linux64_minimal" >> "$GITHUB_ENV"
+      - name: Build core host and install the core
+        run: |
+          cmake -G Ninja -S spikes/phase0/core-host -B build -DCEF_ROOT="$CEF_DIR"
+          ninja -C build
+          sudo mkdir -p /opt/neutron/cores && sudo chown "$USER" /opt/neutron/cores
+          echo "CORE=$(spikes/phase0/linux/install-core.sh "$CEF_DIR" build/neutron-core-host /opt/neutron/cores)" >> "$GITHUB_ENV"
+      - name: Two particles on one core
+        run: |
+          set -o pipefail
+          xvfb-run -a node spikes/phase0/check-shared-core.mjs "$CORE" --no-sandbox | tee result.txt
+          { echo '### Linux: shared core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sandbox under Ubuntu's user namespace restriction
+        run: |
+          run() { xvfb-run -a spikes/phase0/linux/check-sandbox.sh "$CORE" "$1" 2>&1 | tee -a sandbox.txt; return "${PIPESTATUS[0]}"; }
+          chmod -R u+w "$CORE"
+          run userns; userns=$?
+          run apparmor; apparmor=$?
+          sudo apparmor_parser -R /etc/apparmor.d/neutron-core && sudo rm /etc/apparmor.d/neutron-core
+          run suid; suid=$?
+          { echo '### Linux: sandbox'; echo '```'; cat sandbox.txt; echo "exit codes: userns=$userns apparmor=$apparmor suid=$suid"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Plain user namespaces are expected to be blocked here; the two
+          # fixes Neutron would ship must both work.
+          [ $apparmor -eq 0 ] && [ $suid -eq 0 ]
+
+  macos:
+    runs-on: macos-15
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Download CEF
+        run: |
+          brew install ninja >/dev/null
+          curl -sSL "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION//+/%2B}_macosarm64_minimal.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "CEF_DIR=$RUNNER_TEMP/cef_binary_${CEF_VERSION}_macosarm64_minimal" >> "$GITHUB_ENV"
+      - name: Build the core and two particle apps
+        run: |
+          echo "CORE=$(spikes/phase0/macos/build.sh "$CEF_DIR" "$RUNNER_TEMP/work" "$HOME/Library/Application Support/Neutron/cores" "$RUNNER_TEMP/particles" | tail -1)" >> "$GITHUB_ENV"
+      - name: Two particles on one core
+        run: |
+          set -o pipefail
+          node spikes/phase0/check-shared-core.mjs "$CORE" --particles "$RUNNER_TEMP/particles" | tee result.txt
+          { echo '### macOS: shared core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Library validation across signers
+        run: |
+          set -o pipefail
+          spikes/phase0/macos/check-library-validation.sh "$CORE" "$RUNNER_TEMP/particles/Discord.app" | tee lv.txt
+          { echo '### macOS: library validation'; echo '```'; cat lv.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    runs-on: windows-2025
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Download CEF
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/cef.tar.xz" "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION//+/%2B}_windows64_minimal.tar.xz"
+          tar xJf "$RUNNER_TEMP/cef.tar.xz" -C "$RUNNER_TEMP"
+          echo "CEF_DIR=$(cygpath -m "$RUNNER_TEMP")/cef_binary_${CEF_VERSION}_windows64_minimal" >> "$GITHUB_ENV"
+      - name: Build core host and install the core
+        run: |
+          cmake -G "Visual Studio 17 2022" -A x64 -S spikes/phase0/core-host -B build -DCEF_ROOT="$CEF_DIR" -DUSE_SANDBOX=OFF
+          cmake --build build --config Release
+          core="C:/ProgramData/Neutron/cores/chromium-${CEF_VERSION##*chromium-}"
+          mkdir -p "$core"
+          cp -r "$CEF_DIR/Release/." "$CEF_DIR/Resources/." "$core/"
+          cp build/Release/neutron-core-host.exe "$core/"
+          echo "CORE=$core" >> "$GITHUB_ENV"
+      - name: Two particles on one core
+        run: |
+          set -o pipefail
+          node spikes/phase0/check-shared-core.mjs "$CORE" | tee result.txt
+          { echo '### Windows: shared core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

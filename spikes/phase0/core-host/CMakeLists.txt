@@ -1,0 +1,33 @@
+# Builds neutron-core-host against a CEF binary distribution.
+#   cmake -S spikes/phase0/core-host -B build -DCEF_ROOT=/path/to/cef_binary_...
+cmake_minimum_required(VERSION 3.21)
+project(neutron_core_host C CXX)
+
+if(NOT CEF_ROOT)
+  message(FATAL_ERROR "Set -DCEF_ROOT to a CEF binary distribution")
+endif()
+set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "" FORCE)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+list(APPEND CMAKE_MODULE_PATH "${CEF_ROOT}/cmake")
+find_package(CEF REQUIRED)
+
+add_subdirectory(${CEF_LIBCEF_DLL_WRAPPER_PATH} libcef_dll_wrapper)
+
+if(OS_MAC)
+  message(FATAL_ERROR "macOS uses spikes/phase0/macos, not this project")
+endif()
+
+if(OS_WINDOWS)
+  add_executable(neutron-core-host WIN32 main.cc neutron-core-host.exe.manifest)
+  ADD_LOGICAL_TARGET("libcef_lib" "${CEF_LIB_DEBUG}" "${CEF_LIB_RELEASE}")
+  target_link_libraries(neutron-core-host libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS} shell32.lib)
+else()
+  add_executable(neutron-core-host main.cc)
+  ADD_LOGICAL_TARGET("libcef_lib" "${CEF_LIB_DEBUG}" "${CEF_LIB_RELEASE}")
+  target_link_libraries(neutron-core-host libcef_lib libcef_dll_wrapper ${CEF_STANDARD_LIBS})
+  # libcef.so sits next to the host inside the core directory.
+  set_target_properties(neutron-core-host PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+endif()
+SET_EXECUTABLE_TARGET_PROPERTIES(neutron-core-host)
