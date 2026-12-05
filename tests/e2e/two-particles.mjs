@@ -31,7 +31,9 @@ async function evaluate(port, expression) {
 			if (t) {
 				const ws = new WebSocket(t.webSocketDebuggerUrl)
 				await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)))
-				const reply = new Promise((r) => (ws.onmessage = (m) => r(JSON.parse(m.data))))
+				// A script that closes the page (window.close) can close the
+				// socket before the reply arrives; that resolves with no value.
+				const reply = new Promise((r) => ((ws.onmessage = (m) => r(JSON.parse(m.data))), (ws.onclose = () => r({}))))
 				ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }))
 				const msg = await reply
 				ws.close()
