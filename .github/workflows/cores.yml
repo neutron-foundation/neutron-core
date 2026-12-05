@@ -1,0 +1,119 @@
+# System webview cores: build each host, assemble its core, and run the core
+# protocol conformance test and the storage isolation test against it.
+# See tests/conformance/.
+name: System webview cores
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - cores/webkitgtk-host/**
+      - cores/wkwebview-host/**
+      - cores/webview2-host/**
+      - tests/conformance/**
+      - docs/protocol.md
+      - .github/workflows/cores.yml
+
+permissions:
+  contents: read
+
+jobs:
+  webkitgtk:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    steps:
+      # actions/checkout cannot fetch from this repository because it uses
+      # SHA-256 object IDs.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Install WebKitGTK and display tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build pkg-config xvfb xauth \
+            libwebkitgtk-6.0-dev libjson-glib-dev
+      - name: Build the host and assemble the core
+        run: |
+          cmake -G Ninja -S cores/webkitgtk-host -B build/webkitgtk-host
+          ninja -C build/webkitgtk-host
+          core=$(cores/webkitgtk-host/assemble-core.sh build/webkitgtk-host/neutron-webkitgtk-host "$RUNNER_TEMP/cores")
+          cat "$core/core.json"
+          echo "CORE=$core" >> "$GITHUB_ENV"
+      - name: Conformance
+        run: |
+          set -o pipefail
+          # WebKit's bubblewrap sandbox needs unprivileged user namespaces,
+          # which Ubuntu restricts by default; allow them so the host runs
+          # with its sandbox on.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run -a node tests/conformance/run.mjs "$CORE/neutron-webkitgtk-host" | tee result.txt
+          xvfb-run -a node tests/conformance/storage-isolation.mjs "$CORE/neutron-webkitgtk-host" | tee -a result.txt
+          { echo '### Linux: WebKitGTK core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  wkwebview:
+    runs-on: macos-15
+    defaults: { run: { shell: bash } }
+    steps:
+      # actions/checkout cannot fetch from this repository because it uses
+      # SHA-256 object IDs.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Build the host and assemble the core
+        run: |
+          core=$(cores/wkwebview-host/build.sh "$RUNNER_TEMP/wkwebview-host" "$RUNNER_TEMP/cores" | tail -1)
+          cat "$core/core.json"
+          echo "CORE=$core" >> "$GITHUB_ENV"
+      - name: Conformance
+        run: |
+          set -o pipefail
+          node tests/conformance/run.mjs "$CORE/neutron-wkwebview-host" | tee result.txt
+          node tests/conformance/storage-isolation.mjs "$CORE/neutron-wkwebview-host" | tee -a result.txt
+          { echo '### macOS: WKWebView core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  webview2:
+    runs-on: windows-2025
+    defaults: { run: { shell: bash } }
+    steps:
+      # actions/checkout cannot fetch from this repository because it uses
+      # SHA-256 object IDs.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Make sure the WebView2 Runtime is installed
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+          if (-not $pv -or $pv -eq '0.0.0.0') {
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile "$env:RUNNER_TEMP\MicrosoftEdgeWebview2Setup.exe"
+            Start-Process -Wait -FilePath "$env:RUNNER_TEMP\MicrosoftEdgeWebview2Setup.exe" -ArgumentList '/silent', '/install'
+            $pv = (Get-ItemProperty -Path $key -Name pv).pv
+          }
+          "WebView2 Runtime $pv"
+      - name: Build the host and assemble the core
+        run: |
+          cmake -A x64 -S cores/webview2-host -B build/webview2-host
+          cmake --build build/webview2-host --config Release
+          core=$(powershell -NoProfile -ExecutionPolicy Bypass -File cores/webview2-host/assemble-core.ps1 \
+            build/webview2-host/Release/neutron-webview2-host.exe "C:/ProgramData/Neutron/cores" | tr -d '\r' | tail -1)
+          cat "$core/core.json"
+          echo "CORE=$core" >> "$GITHUB_ENV"
+      - name: Conformance
+        run: |
+          set -o pipefail
+          node tests/conformance/run.mjs "$CORE/neutron-webview2-host.exe" | tee result.txt
+          node tests/conformance/storage-isolation.mjs "$CORE/neutron-webview2-host.exe" | tee -a result.txt
+          { echo '### Windows: WebView2 core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
