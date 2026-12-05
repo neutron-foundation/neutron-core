@@ -18,8 +18,8 @@ pub use manifest::{
     FORMAT, MAX_CLOCK_SKEW, MAX_VALIDITY,
 };
 pub use policy::{
-    apply_action, current_platform, in_rollout, insecure_installed, major, plan_core_updates, record_revocations, rollout_bucket,
-    select_core,
+    apply_action, channels_in_use, core_channel, current_platform, in_rollout, insecure_installed, major, plan_core_updates,
+    record_revocations, rollout_bucket, select_core, CHANNELS_FILE,
     Action, InsecureCore, MachineId,
 };
 pub use usage::{collect_garbage, gc_candidates, read_usage, record_use, usage_file, GcReport, GC_AGE};

@@ -238,6 +238,12 @@ pub fn data_dir_of(particle: &Particle) -> PathBuf {
 
 /// Runs a particle until it quits. Returns the process exit code.
 pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
+    // Held until the particle exits, so updates never remove a core it runs on.
+    let _leases = [Some(core), runtime]
+        .into_iter()
+        .flatten()
+        .map(|c| c.lease().map_err(|e| format!("{}: {e}", c.dir.display())))
+        .collect::<Result<Vec<_>, _>>()?;
     let (tx, inputs) = mpsc::channel();
     let mut host = Peer::spawn(host_command(particle, core, options)?, Pipes::Stdio, tx.clone(), Input::Host, || Input::HostClosed)?;
     let mut backend = None;
