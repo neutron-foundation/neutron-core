@@ -157,8 +157,12 @@ impl Store {
             let Ok(entries) = fs::read_dir(root) else { continue };
             for entry in entries.flatten() {
                 let dir = entry.path();
+                // Staging (.x.installing), leftover (.x.old), and renamed
+                // directories are never cores.
                 if let Some(core) = read_core(&dir) {
-                    cores.push(core);
+                    if entry.file_name().to_str() == Some(InstalledCore::dir_name(&core.info).as_str()) {
+                        cores.push(core);
+                    }
                 }
             }
         }
@@ -167,14 +171,18 @@ impl Store {
 
     /// The core for the first requirement that any installed core satisfies,
     /// choosing the newest matching version.
+    ///
+    /// Roots are searched in order and the first root with a match wins, so
+    /// a core the user can write never overrides one in an admin-only root.
     pub fn resolve(&self, requirements: &[EngineRequirement]) -> Option<InstalledCore> {
-        let cores = self.list();
         requirements.iter().find_map(|req| {
-            cores
-                .iter()
-                .filter(|c| req.matches(&c.info))
-                .max_by_key(|c| EngineVersion::parse(&c.info.version))
-                .cloned()
+            self.roots.iter().find_map(|root| {
+                Store::new(vec![root.clone()])
+                    .list()
+                    .into_iter()
+                    .filter(|c| req.matches(&c.info))
+                    .max_by_key(|c| EngineVersion::parse(&c.info.version))
+            })
         })
     }
 
@@ -222,26 +230,63 @@ pub fn read_core(dir: &Path) -> Option<InstalledCore> {
     let text = fs::read_to_string(dir.join("core.json")).ok()?;
     let info: CoreInfo = serde_json::from_str(&text).ok()?;
     EngineVersion::parse(&info.version)?;
-    // The host path must stay inside the core.
-    let host = Path::new(&info.host);
-    if host.is_absolute() || host.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    // engine and version become a directory name.
+    if !valid_engine(&info.engine) {
         return None;
     }
-    if !dir.join(host).exists() {
+    // The host must be a regular file inside the core after following
+    // symlinks, so nothing outside the core decides what particles run.
+    let host = Path::new(&info.host);
+    if info.host.is_empty() || host.is_absolute() || host.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let root = fs::canonicalize(dir).ok()?;
+    let resolved = fs::canonicalize(dir.join(host)).ok()?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
         return None;
     }
     Some(InstalledCore { dir: dir.to_path_buf(), info })
 }
 
+/// Engine names: lowercase letters, digits, `_` and `-`, starting with a
+/// letter or digit.
+pub fn valid_engine(engine: &str) -> bool {
+    engine.len() <= 64
+        && engine.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && engine.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    copy_tree_in(from, to, from)
+}
+
+fn copy_tree_in(from: &Path, to: &Path, top: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let dest = to.join(entry.file_name());
         if kind.is_dir() {
-            copy_tree(&entry.path(), &dest)?;
+            copy_tree_in(&entry.path(), &dest, top)?;
         } else if kind.is_symlink() {
+            // Relative links that stay inside the core (macOS frameworks
+            // use them) are kept; anything else is refused.
+            let target = fs::read_link(entry.path())?;
+            let inside = !target.is_absolute()
+                && entry.path().parent().map(|p| p.join(&target)).is_some_and(|t| {
+                    let depth = t.strip_prefix(top).map(|r| {
+                        r.components().try_fold(0i32, |d, c| match c {
+                            std::path::Component::ParentDir if d == 0 => None,
+                            std::path::Component::ParentDir => Some(d - 1),
+                            std::path::Component::CurDir => Some(d),
+                            _ => Some(d + 1),
+                        })
+                    });
+                    matches!(depth, Ok(Some(_)))
+                });
+            if !inside {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} links outside the core", entry.path().display())));
+            }
             copy_symlink(&entry.path(), &dest)?;
         } else {
             fs::copy(entry.path(), &dest)?;
@@ -388,11 +433,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cores_whose_host_escapes_the_core() {
+    fn rejects_cores_whose_host_or_engine_escapes_the_core() {
         let tmp = tempdir();
         let dir = fake_core(&tmp, "chromium", "1.0");
-        fs::write(dir.join("core.json"), json!({ "engine": "chromium", "version": "1.0", "host": "../host" }).to_string()).unwrap();
-        assert!(read_core(&dir).is_none());
+        let set = |engine: &str, host: &str| {
+            fs::write(dir.join("core.json"), json!({ "engine": engine, "version": "1.0", "host": host }).to_string()).unwrap();
+            read_core(&dir).is_some()
+        };
+        assert!(set("chromium", "host"));
+        assert!(!set("chromium", "../host"));
+        assert!(!set("chromium", ""));
+        assert!(!set("chromium", "lib"), "a directory is not a host");
+        for engine in ["../../victim/tool", "/abs/path", "Chromium", "a/b", ""] {
+            assert!(!set(engine, "host"), "engine {engine:?} must be refused");
+        }
+        #[cfg(unix)]
+        {
+            fs::write(tmp.join("outside"), "x").unwrap();
+            std::os::unix::fs::symlink(tmp.join("outside"), dir.join("linked")).unwrap();
+            assert!(!set("chromium", "linked"), "a host symlinked outside the core is refused");
+            // Installing a core with an outside link fails, and leaves nothing.
+            fs::write(dir.join("core.json"), json!({ "engine": "chromium", "version": "1.0", "host": "host" }).to_string()).unwrap();
+            let root = tmp.join("cores");
+            assert!(Store::new(vec![root.clone()]).install_dir(&dir, &root).is_err());
+            fs::remove_file(dir.join("linked")).unwrap();
+            std::os::unix::fs::symlink("lib/engine.so", dir.join("inner")).unwrap();
+            let core = Store::new(vec![root.clone()]).install_dir(&dir, &root).unwrap();
+            assert!(fs::symlink_metadata(core.dir.join("inner")).unwrap().file_type().is_symlink(), "inside links are kept");
+        }
+    }
+
+    #[test]
+    fn first_root_wins_and_staging_directories_are_ignored() {
+        let tmp = tempdir();
+        let (machine, user) = (tmp.join("machine"), tmp.join("user"));
+        let store = Store::new(vec![machine.clone(), user.clone()]);
+        store.install_dir(&fake_core(&tmp.join("s"), "chromium", "156.0.1.1"), &machine).unwrap();
+        // A newer core in the per-user root must not win over the machine's.
+        store.install_dir(&fake_core(&tmp.join("s"), "chromium", "156.9.0.0"), &user).unwrap();
+        let pick = store.resolve(&reqs(json!({ "chromium": "^156" }))).unwrap();
+        assert_eq!(pick.dir, machine.join("chromium-156.0.1.1"));
+        // Only the user root has 157, so it is used.
+        store.install_dir(&fake_core(&tmp.join("s"), "chromium", "157.0.0.1"), &user).unwrap();
+        assert_eq!(store.resolve(&reqs(json!({ "chromium": "^157" }))).unwrap().info.version, "157.0.0.1");
+        // A half-copied staging directory is not a core.
+        let staging = machine.join(".chromium-158.0.0.1.installing");
+        copy_tree(&fake_core(&tmp.join("s"), "chromium", "158.0.0.1"), &staging).unwrap();
+        assert!(store.resolve(&reqs(json!({ "chromium": "^158" }))).is_none());
     }
 
     fn tempdir() -> PathBuf {

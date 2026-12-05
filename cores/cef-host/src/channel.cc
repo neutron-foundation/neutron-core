@@ -104,12 +104,17 @@ Channel* Channel::Open() {
   CloseHandle(in);
   CloseHandle(out);
 #else
+  // Engine children inherit fds 0 and 1, so failing to move the protocol
+  // off them must stop the host rather than leak the channel.
   g_channel->in_ = fcntl(0, F_DUPFD_CLOEXEC, 3);
   g_channel->out_ = fcntl(1, F_DUPFD_CLOEXEC, 3);
   int null_fd = open("/dev/null", O_RDONLY);
-  dup2(null_fd, 0);
+  if (g_channel->in_ < 0 || g_channel->out_ < 0 || null_fd < 0 || dup2(null_fd, 0) < 0 ||
+      dup2(2, 1) < 0) {
+    fprintf(stderr, "neutron: cannot move the protocol channel off stdin and stdout\n");
+    _exit(70);
+  }
   close(null_fd);
-  dup2(2, 1);
 #endif
   return g_channel;
 }
@@ -173,6 +178,10 @@ void Channel::Send(Dict message) {
   CefRefPtr<CefValue> value = CefValue::Create();
   value->SetDictionary(message);
   std::string json = ToJSON(value);
+  if (json.size() > kMaxFrame) {
+    fprintf(stderr, "neutron: dropped a %zu-byte message over the frame limit\n", json.size());
+    return;
+  }
   uint32_t size = static_cast<uint32_t>(json.size());
   char header[4] = {static_cast<char>(size & 0xff), static_cast<char>((size >> 8) & 0xff),
                     static_cast<char>((size >> 16) & 0xff), static_cast<char>(size >> 24)};
