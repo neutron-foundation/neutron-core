@@ -10,6 +10,7 @@
 #include <wrl.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cwctype>
@@ -415,6 +416,10 @@ struct Window {
   ComPtr<ICoreWebView2> webview;
   // Requests that arrived before the webview was ready.
   std::vector<std::function<void()>> deferred;
+  HMENU menu = nullptr;  // this window's copy of the application menu
+  // Full screen (the togglefullscreen role) hides the frame and the menu bar.
+  bool fullscreen = false;
+  WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
 };
 std::map<int64_t, std::unique_ptr<Window>> g_windows;
 std::map<HWND, int64_t> g_window_ids;
@@ -460,6 +465,9 @@ void OnWindowDestroyed(HWND hwnd) {
   g_window_ids.erase(it);
   std::unique_ptr<Window> w = std::move(g_windows[id]);
   g_windows.erase(id);
+  // A window destroys the menu it shows; a full-screen one shows none.
+  if (w->fullscreen && w->menu)
+    DestroyMenu(w->menu);
   if (w->controller)
     w->controller->Close();
   Event("window.closed", {{"windowId", id}});
@@ -467,6 +475,529 @@ void OnWindowDestroyed(HWND hwnd) {
   for (auto& run : w->deferred)
     run();
   QuitIfDone();
+}
+
+// ---------------------------------------------------------------------------
+// menu.setApplicationMenu: a Win32 menu bar in every window, as the Chromium
+// host does it (cores/cef-host). The menu is host-wide; each window shows its
+// own HMENU copy and reports clicks as its own. This host matches the items'
+// accelerators itself, from its message loop and, while the page has focus,
+// from WebView2's AcceleratorKeyPressed.
+
+constexpr UINT kFirstCommand = 1000;
+
+struct Accel {
+  UINT vk = 0;
+  bool shift = false, ctrl = false, alt = false;
+  std::string key;  // the protocol's lowercase name, for test.appMenu
+};
+
+struct AppItem {
+  enum Kind { kSeparator, kNormal, kCheckbox, kSubmenu, kRole } kind = kNormal;
+  std::string label, id, role;
+  bool enabled = true, checked = false;
+  bool has_accel = false;
+  bool bind = true;  // whether the accelerator is a window key, not only shown
+  Accel accel;
+  std::vector<AppItem> items;
+  UINT command = 0;
+};
+
+std::vector<AppItem> g_app_menu;
+std::vector<AppItem*> g_app_commands;  // command - kFirstCommand -> item
+std::vector<AppItem*> g_bound;         // items whose accelerator this host binds
+
+// Fills |out| from an accelerator such as "CmdOrCtrl+Shift+N" (see
+// docs/protocol.md). False when it is malformed. Cmd and Super have no key
+// here; |out_has_key| is false for them.
+bool ParseAccelerator(std::string text, Accel& out, bool& out_has_key) {
+  std::vector<std::string> parts;
+  // "Ctrl++" and a bare "+" end in the + key.
+  bool bare_plus = text == "+";
+  bool plus_key = bare_plus || (text.size() >= 2 && text.compare(text.size() - 2, 2, "++") == 0);
+  if (plus_key)
+    text.resize(text.size() - (bare_plus ? 1 : 2));
+  size_t start = 0;
+  if (!text.empty()) {
+    for (;;) {
+      size_t at = text.find('+', start);
+      parts.push_back(text.substr(start, at == std::string::npos ? std::string::npos : at - start));
+      if (at == std::string::npos)
+        break;
+      start = at + 1;
+    }
+  }
+  if (plus_key)
+    parts.push_back("+");
+  if (parts.empty() || parts.back().empty())
+    return false;
+  out_has_key = true;
+  for (size_t i = 0; i + 1 < parts.size(); ++i) {
+    std::string m = Lower(parts[i]);
+    if (m == "cmdorctrl" || m == "commandorcontrol" || m == "ctrl" || m == "control")
+      out.ctrl = true;
+    else if (m == "alt" || m == "option")
+      out.alt = true;
+    else if (m == "shift")
+      out.shift = true;
+    else if (m == "cmd" || m == "command" || m == "super" || m == "meta")
+      out_has_key = false;
+    else
+      return false;
+  }
+  std::string key = Lower(parts.back());
+  static const std::map<std::string, UINT> named = {
+      {"enter", VK_RETURN}, {"return", VK_RETURN}, {"tab", VK_TAB}, {"space", VK_SPACE},
+      {"backspace", VK_BACK}, {"delete", VK_DELETE}, {"escape", VK_ESCAPE}, {"esc", VK_ESCAPE},
+      {"up", VK_UP}, {"down", VK_DOWN}, {"left", VK_LEFT}, {"right", VK_RIGHT}, {"home", VK_HOME},
+      {"end", VK_END}, {"pageup", VK_PRIOR}, {"pagedown", VK_NEXT}, {"plus", VK_OEM_PLUS},
+      {"+", VK_OEM_PLUS}};
+  static const std::map<std::string, std::string> aliases = {{"return", "enter"}, {"esc", "escape"}, {"+", "plus"}};
+  if (auto it = named.find(key); it != named.end()) {
+    out.vk = it->second;
+    out.key = aliases.count(key) ? aliases.at(key) : key;
+    return true;
+  }
+  if (key.size() >= 2 && key.size() <= 3 && key[0] == 'f' &&
+      key.find_first_not_of("0123456789", 1) == std::string::npos) {
+    int n = std::stoi(key.substr(1));
+    if (n < 1 || n > 24)
+      return false;
+    out.vk = VK_F1 + n - 1;
+    out.key = key;
+    return true;
+  }
+  if (key.size() != 1)
+    return false;
+  char c = key[0];
+  static const std::map<char, UINT> punctuation = {
+      {'=', VK_OEM_PLUS}, {'-', VK_OEM_MINUS}, {',', VK_OEM_COMMA}, {'.', VK_OEM_PERIOD},
+      {'/', VK_OEM_2},    {';', VK_OEM_1},     {'\'', VK_OEM_7},    {'[', VK_OEM_4},
+      {']', VK_OEM_6},    {'\\', VK_OEM_5},    {'`', VK_OEM_3}};
+  if (c >= 'a' && c <= 'z')
+    out.vk = 'A' + (c - 'a');
+  else if (c >= '0' && c <= '9')
+    out.vk = c;
+  else if (punctuation.count(c))
+    out.vk = punctuation.at(c);
+  else
+    return false;
+  out.key = key;
+  return true;
+}
+
+// Roles this host carries out. about, hide, hideOthers, and unhide are
+// macOS-only and leave their item out. Edit roles show their usual keys,
+// which the page already handles; the others bind them.
+struct RoleDef {
+  const char* label;
+  const char* accelerator;
+  bool bind;
+};
+const std::map<std::string, RoleDef>& Roles() {
+  static const std::map<std::string, RoleDef> roles = {
+      {"quit", {"Exit", "", true}},
+      {"about", {nullptr, "", false}},
+      {"hide", {nullptr, "", false}},
+      {"hideOthers", {nullptr, "", false}},
+      {"unhide", {nullptr, "", false}},
+      {"undo", {"Undo", "Ctrl+Z", false}},
+      {"redo", {"Redo", "Ctrl+Y", false}},
+      {"cut", {"Cut", "Ctrl+X", false}},
+      {"copy", {"Copy", "Ctrl+C", false}},
+      {"paste", {"Paste", "Ctrl+V", false}},
+      {"pasteAndMatchStyle", {"Paste and Match Style", "Ctrl+Shift+V", false}},
+      {"delete", {"Delete", "", false}},
+      {"selectAll", {"Select All", "Ctrl+A", false}},
+      {"minimize", {"Minimize", "Ctrl+M", true}},
+      {"zoom", {"Zoom", "", true}},
+      {"close", {"Close Window", "Ctrl+W", true}},
+      {"front", {"Bring All to Front", "", true}},
+      {"togglefullscreen", {"Toggle Full Screen", "F11", true}},
+  };
+  return roles;
+}
+
+bool SetAccel(AppItem& item, const std::string& text, std::string& error) {
+  Accel accel;
+  bool has_key = true;
+  if (!ParseAccelerator(text, accel, has_key)) {
+    error = "bad accelerator \"" + text + "\"";
+    return false;
+  }
+  item.accel = accel;
+  item.has_accel = has_key;
+  return true;
+}
+
+// Drops separators left first, last, or doubled by left-out items.
+void TidySeparators(std::vector<AppItem>& items) {
+  std::vector<AppItem> out;
+  for (AppItem& item : items) {
+    if (item.kind == AppItem::kSeparator && (out.empty() || out.back().kind == AppItem::kSeparator))
+      continue;
+    out.push_back(std::move(item));
+  }
+  if (!out.empty() && out.back().kind == AppItem::kSeparator)
+    out.pop_back();
+  items = std::move(out);
+}
+
+bool ParseAppItems(const json& list, int depth, int& count, std::vector<AppItem>& out,
+                   std::string& error) {
+  if (depth > 4) {
+    error = "menus nest at most 4 deep";
+    return false;
+  }
+  for (const json& d : list) {
+    if (++count > 256) {
+      error = "a menu has at most 256 items";
+      return false;
+    }
+    if (!d.is_object()) {
+      error = "menu items must be objects";
+      return false;
+    }
+    std::string type = StringAt(d, "type");
+    AppItem item;
+    if (type == "separator") {
+      item.kind = AppItem::kSeparator;
+      out.push_back(std::move(item));
+      continue;
+    }
+    item.enabled = BoolAt(d, "enabled", true);
+    bool has_label = d.contains("label") && d["label"].is_string();
+    if (has_label)
+      item.label = StringAt(d, "label");
+    std::string accel_text;
+    if (d.contains("accelerator")) {
+      if (!d["accelerator"].is_string()) {
+        error = "bad accelerator";
+        return false;
+      }
+      accel_text = StringAt(d, "accelerator");
+    }
+    if (d.contains("role")) {
+      std::string role = StringAt(d, "role");
+      auto it = Roles().find(role);
+      if (it == Roles().end()) {
+        error = "unknown menu role \"" + role + "\"";
+        return false;
+      }
+      item.kind = AppItem::kRole;
+      item.role = role;
+      if (!has_label && it->second.label)
+        item.label = it->second.label;
+      item.bind = it->second.bind;
+      if (!accel_text.empty()) {
+        item.bind = true;
+        if (!SetAccel(item, accel_text, error))
+          return false;
+      } else if (*it->second.accelerator && !SetAccel(item, it->second.accelerator, error)) {
+        return false;
+      }
+      if (it->second.label)  // macOS-only roles are left out
+        out.push_back(std::move(item));
+      continue;
+    }
+    if (!has_label) {
+      error = "menu item without a label";
+      return false;
+    }
+    if (d.contains("submenu")) {
+      if (!d["submenu"].is_array()) {
+        error = "submenu must be an array";
+        return false;
+      }
+      item.kind = AppItem::kSubmenu;
+      if (!ParseAppItems(d["submenu"], depth + 1, count, item.items, error))
+        return false;
+      out.push_back(std::move(item));
+      continue;
+    }
+    std::string id = StringAt(d, "id");
+    if (id.empty() || id.size() > 128) {
+      error = "menu item \"" + item.label + "\" needs an id";
+      return false;
+    }
+    item.id = id;
+    if (type == "checkbox") {
+      item.kind = AppItem::kCheckbox;
+      item.checked = BoolAt(d, "checked", false);
+    } else if (!type.empty() && type != "normal") {
+      error = "unknown menu item type \"" + type + "\"";
+      return false;
+    }
+    if (!accel_text.empty() && !SetAccel(item, accel_text, error))
+      return false;
+    out.push_back(std::move(item));
+  }
+  TidySeparators(out);
+  return true;
+}
+
+void NumberCommands(std::vector<AppItem>& items) {
+  for (AppItem& item : items) {
+    if (item.kind == AppItem::kSeparator)
+      continue;
+    item.command = kFirstCommand + static_cast<UINT>(g_app_commands.size());
+    g_app_commands.push_back(&item);
+    NumberCommands(item.items);
+  }
+}
+
+// Items in disabled submenus bind no key, as their menu cannot be opened.
+void BindAccelerators(std::vector<AppItem>& items) {
+  for (AppItem& item : items) {
+    if (item.has_accel && item.bind && item.enabled)
+      g_bound.push_back(&item);
+    if (item.enabled)
+      BindAccelerators(item.items);
+  }
+}
+
+// The text a menu shows after an item's label, such as "Ctrl+Shift+N".
+std::wstring AccelText(const Accel& accel) {
+  static const std::map<std::string, std::string> names = {
+      {"plus", "+"}, {"pageup", "PgUp"}, {"pagedown", "PgDn"}, {"escape", "Esc"}, {"delete", "Del"}};
+  std::string key = names.count(accel.key) ? names.at(accel.key) : accel.key;
+  if (!key.empty())
+    key[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(key[0])));
+  return Wide(std::string(accel.ctrl ? "Ctrl+" : "") + (accel.alt ? "Alt+" : "") +
+              (accel.shift ? "Shift+" : "") + key);
+}
+
+// Win32 menus read & as a mnemonic marker; protocol labels are plain text.
+std::wstring MenuLabel(const std::string& label) {
+  std::wstring out;
+  for (wchar_t c : Wide(label)) {
+    out += c;
+    if (c == L'&')
+      out += L'&';
+  }
+  return out;
+}
+
+HMENU BuildMenu(const std::vector<AppItem>& items, bool bar) {
+  HMENU menu = bar ? CreateMenu() : CreatePopupMenu();
+  for (const AppItem& item : items) {
+    UINT grayed = item.enabled ? 0 : MF_GRAYED;
+    if (item.kind == AppItem::kSeparator) {
+      AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    } else if (item.kind == AppItem::kSubmenu) {
+      AppendMenuW(menu, MF_POPUP | grayed, reinterpret_cast<UINT_PTR>(BuildMenu(item.items, false)),
+                  MenuLabel(item.label).c_str());
+    } else {
+      std::wstring text = MenuLabel(item.label);
+      if (item.has_accel)
+        text += L"\t" + AccelText(item.accel);
+      AppendMenuW(menu, MF_STRING | grayed | (item.checked ? MF_CHECKED : 0), item.command, text.c_str());
+    }
+  }
+  return menu;
+}
+
+// Keeps the page filling the client area, which the menu bar shares.
+void FitWebView(Window* w) {
+  if (!w->controller)
+    return;
+  RECT bounds;
+  GetClientRect(w->hwnd, &bounds);
+  w->controller->put_Bounds(bounds);
+}
+
+// Shows the current application menu in a window, or removes its bar.
+void AttachMenu(Window* w) {
+  HMENU old = w->menu;
+  w->menu = g_app_menu.empty() ? nullptr : BuildMenu(g_app_menu, true);
+  if (!w->fullscreen) {
+    SetMenu(w->hwnd, w->menu);
+    DrawMenuBar(w->hwnd);
+    FitWebView(w);
+  }
+  if (old)
+    DestroyMenu(old);
+}
+
+bool SetApplicationMenu(const json& list, std::string& error) {
+  std::vector<AppItem> menu;
+  int count = 0;
+  if (!ParseAppItems(list, 1, count, menu, error))
+    return false;
+  for (const AppItem& item : menu) {
+    if (item.kind != AppItem::kSubmenu) {
+      error = "every top-level item of the application menu must be a submenu";
+      return false;
+    }
+  }
+  g_app_menu = std::move(menu);
+  g_app_commands.clear();
+  g_bound.clear();
+  NumberCommands(g_app_menu);
+  BindAccelerators(g_app_menu);
+  for (auto& [id, w] : g_windows)
+    AttachMenu(w.get());
+  return true;
+}
+
+// test.appMenu: the menu as this host shows it.
+json DescribeAppMenu(const std::vector<AppItem>& items) {
+  json list = json::array();
+  for (const AppItem& item : items) {
+    if (item.kind == AppItem::kSeparator) {
+      list.push_back(json{{"separator", true}});
+      continue;
+    }
+    json mods = json::array();
+    if (item.has_accel) {
+      if (item.accel.alt)
+        mods.push_back("alt");
+      if (item.accel.ctrl)
+        mods.push_back("ctrl");
+      if (item.accel.shift)
+        mods.push_back("shift");
+    }
+    json d = {{"label", item.label},
+              {"enabled", item.enabled},
+              {"checked", item.checked},
+              {"key", item.has_accel ? item.accel.key : ""},
+              {"modifiers", mods}};
+    if (item.kind == AppItem::kSubmenu)
+      d["submenu"] = DescribeAppMenu(item.items);
+    list.push_back(d);
+  }
+  return list;
+}
+
+// The window a test click belongs to: the foreground one, if it is this
+// host's.
+int64_t ActiveWindowId() {
+  auto it = g_window_ids.find(GetForegroundWindow());
+  return it == g_window_ids.end() ? 0 : it->second;
+}
+
+void ToggleFullscreen(Window* w) {
+  LONG style = GetWindowLongW(w->hwnd, GWL_STYLE);
+  if (!w->fullscreen) {
+    MONITORINFO monitor{sizeof(monitor)};
+    GetWindowPlacement(w->hwnd, &w->placement);
+    GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+    w->fullscreen = true;
+    SetMenu(w->hwnd, nullptr);
+    SetWindowLongW(w->hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+    const RECT& r = monitor.rcMonitor;
+    SetWindowPos(w->hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+  } else {
+    w->fullscreen = false;
+    SetWindowLongW(w->hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+    SetMenu(w->hwnd, w->menu);
+    SetWindowPlacement(w->hwnd, &w->placement);
+    SetWindowPos(w->hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+  }
+  FitWebView(w);
+}
+
+// WebView2 has no editing commands, so the edit roles press their usual keys
+// in the page, which must be in the foreground window.
+void PressKeys(Window* w, std::initializer_list<WORD> keys) {
+  if (GetForegroundWindow() != w->hwnd || !w->controller)
+    return;
+  w->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+  std::vector<INPUT> input;
+  for (WORD key : keys) {
+    INPUT down{};
+    down.type = INPUT_KEYBOARD;
+    down.ki.wVk = key;
+    input.push_back(down);
+  }
+  for (auto it = keys.end(); it != keys.begin();) {
+    INPUT up{};
+    up.type = INPUT_KEYBOARD;
+    up.ki.wVk = *--it;
+    up.ki.dwFlags = KEYEVENTF_KEYUP;
+    input.push_back(up);
+  }
+  SendInput(static_cast<UINT>(input.size()), input.data(), sizeof(INPUT));
+}
+
+void RunRole(int64_t window_id, const std::string& role) {
+  if (role == "quit")
+    return Quit();
+  if (role == "front") {
+    for (auto& [id, w] : g_windows)
+      ShowWindow(w->hwnd, IsIconic(w->hwnd) ? SW_RESTORE : SW_SHOW);
+    return;
+  }
+  Window* w = WindowFor(window_id ? window_id : ActiveWindowId());
+  if (!w)
+    return;
+  if (role == "minimize")
+    ShowWindow(w->hwnd, SW_MINIMIZE);
+  else if (role == "zoom")
+    ShowWindow(w->hwnd, IsZoomed(w->hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+  else if (role == "close")
+    PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
+  else if (role == "togglefullscreen")
+    ToggleFullscreen(w);
+  else if (role == "undo")
+    PressKeys(w, {VK_CONTROL, 'Z'});
+  else if (role == "redo")
+    PressKeys(w, {VK_CONTROL, 'Y'});
+  else if (role == "cut")
+    PressKeys(w, {VK_CONTROL, 'X'});
+  else if (role == "copy")
+    PressKeys(w, {VK_CONTROL, 'C'});
+  else if (role == "paste")
+    PressKeys(w, {VK_CONTROL, 'V'});
+  else if (role == "pasteAndMatchStyle")
+    PressKeys(w, {VK_CONTROL, VK_SHIFT, 'V'});
+  else if (role == "delete")
+    PressKeys(w, {VK_DELETE});
+  else if (role == "selectAll")
+    PressKeys(w, {VK_CONTROL, 'A'});
+}
+
+void RunAppCommand(int64_t window_id, UINT command) {
+  size_t i = command - kFirstCommand;
+  if (command < kFirstCommand || i >= g_app_commands.size())
+    return;
+  AppItem* item = g_app_commands[i];
+  if (!item->enabled || item->kind == AppItem::kSubmenu || item->kind == AppItem::kSeparator)
+    return;
+  if (item->kind == AppItem::kRole)
+    return RunRole(window_id, item->role);
+  json params = {{"id", item->id}};
+  if (item->kind == AppItem::kCheckbox) {
+    item->checked = !item->checked;
+    params["checked"] = item->checked;
+    for (auto& [id, w] : g_windows)
+      if (w->menu)
+        CheckMenuItem(w->menu, command, MF_BYCOMMAND | (item->checked ? MF_CHECKED : MF_UNCHECKED));
+  }
+  if (!window_id)
+    window_id = ActiveWindowId();
+  if (window_id)
+    params["windowId"] = window_id;
+  Event("menu.clicked", params);
+}
+
+// Whether |vk|, with the modifiers held now, is a bound accelerator. When
+// |run| is set, its item is chosen in |hwnd| through WM_COMMAND, so it never
+// runs inside a WebView2 callback.
+bool MatchAccelerator(HWND hwnd, UINT vk, bool run) {
+  auto held = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+  bool ctrl = held(VK_CONTROL), alt = held(VK_MENU), shift = held(VK_SHIFT);
+  for (AppItem* item : g_bound) {
+    if (item->accel.vk != vk || item->accel.ctrl != ctrl || item->accel.alt != alt ||
+        item->accel.shift != shift)
+      continue;
+    if (run)
+      PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(item->command, 1), 0);
+    return true;
+  }
+  return false;
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -478,6 +1009,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT bounds;
         GetClientRect(hwnd, &bounds);
         w->controller->put_Bounds(bounds);
+      }
+      break;
+    case WM_COMMAND:
+      // A menu bar choice (0) or an accelerator MatchAccelerator posted (1).
+      if (w && lp == 0 && HIWORD(wp) <= 1) {
+        RunAppCommand(w->id, LOWORD(wp));
+        return 0;
       }
       break;
     case WM_SETFOCUS:
@@ -628,6 +1166,30 @@ void SetUpWebView(Window* w, const std::wstring& url, bool show) {
           .Get(),
       &token);
 
+  // While the page has focus, keys go to it, not to this host's message
+  // loop; WebView2 shows this host the ones with Ctrl or Alt and the
+  // function keys first.
+  w->controller->add_AcceleratorKeyPressed(
+      Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+          [id](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT {
+            COREWEBVIEW2_KEY_EVENT_KIND kind;
+            args->get_KeyEventKind(&kind);
+            if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+                kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+              return S_OK;
+            UINT vk = 0;
+            COREWEBVIEW2_PHYSICAL_KEY_STATUS status{};
+            args->get_VirtualKey(&vk);
+            args->get_PhysicalKeyStatus(&status);
+            // A held key chooses the item once and still never reaches the page.
+            Window* w = WindowFor(id);
+            if (w && MatchAccelerator(w->hwnd, vk, !status.WasKeyDown))
+              args->put_Handled(TRUE);
+            return S_OK;
+          })
+          .Get(),
+      &token);
+
   webview->add_WindowCloseRequested(
       Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
           [id](ICoreWebView2*, IUnknown*) -> HRESULT {
@@ -652,13 +1214,14 @@ void CreateParticleWindow(Window* w, const std::wstring& title, int width, int h
   UINT dpi = GetDpiForSystem();
   int wpx = MulDiv(width, dpi, 96), hpx = MulDiv(height, dpi, 96);
   RECT frame = {0, 0, wpx, hpx};
-  AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+  AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, g_app_menu.empty() ? FALSE : TRUE, 0, dpi);
   int fw = frame.right - frame.left, fh = frame.bottom - frame.top;
   int x = work.left + ((work.right - work.left) - fw) / 2;
   int y = work.top + ((work.bottom - work.top) - fh) / 2;
   w->hwnd = CreateWindowExW(0, L"NeutronParticleWindow", title.c_str(), WS_OVERLAPPEDWINDOW, x, y,
                             fw, fh, nullptr, nullptr, instance, nullptr);
   g_window_ids[w->hwnd] = w->id;
+  AttachMenu(w);
   if (show) {
     ShowWindow(w->hwnd, SW_SHOWNORMAL);
     UpdateWindow(w->hwnd);
@@ -750,6 +1313,36 @@ void HandleRequest(int64_t id, const std::string& method, const json& p) {
   if (method == "app.quit") {
     Respond(id);
     return Quit();
+  }
+  if (method == "menu.setApplicationMenu") {
+    auto menu = p.find("menu");
+    if (menu == p.end() || !menu->is_array())
+      return Fail(id, "bad_params", "menu must be an array");
+    std::string error;
+    if (!SetApplicationMenu(*menu, error))
+      return Fail(id, "bad_params", error);
+    return Respond(id);
+  }
+  if (method == "test.appMenu" && g_settings.test_hooks)
+    return Respond(id, {{"menu", DescribeAppMenu(g_app_menu)}});
+  if (method == "test.clickAppMenu" && g_settings.test_hooks) {
+    const std::vector<AppItem>* items = &g_app_menu;
+    const AppItem* item = nullptr;
+    auto path = p.find("path");
+    for (size_t i = 0; path != p.end() && path->is_array() && i < path->size(); ++i) {
+      const json& step = (*path)[i];
+      int64_t index = step.is_number_integer() ? step.get<int64_t>() : -1;
+      if (index < 0 || static_cast<size_t>(index) >= items->size()) {
+        item = nullptr;
+        break;
+      }
+      item = &(*items)[index];
+      items = &item->items;
+    }
+    if (!item)
+      return Fail(id, "bad_params", "no item at that path");
+    RunAppCommand(0, item->command);
+    return Respond(id);
   }
 
   static const char* window_methods[] = {"window.close",   "window.setTitle", "window.focus",
@@ -901,7 +1494,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
             LPWSTR version = nullptr;
             env->get_BrowserVersionString(&version);
-            json caps = {"window", "webview", "ipc", "dialog"};
+            json caps = {"window", "webview", "ipc", "dialog", "app-menu"};
             // A real Chrome DevTools Protocol endpoint, from the runtime itself.
             if (!g_settings.debug_port.empty())
               caps.push_back("devtools");
@@ -922,6 +1515,13 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
   MSG msg;
   int exit_code = 0;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    // Application menu accelerators, while a window itself has focus.
+    if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+      HWND root = msg.hwnd ? GetAncestor(msg.hwnd, GA_ROOT) : nullptr;
+      bool repeat = (msg.lParam & (1 << 30)) != 0;
+      if (root && g_window_ids.count(root) && MatchAccelerator(root, static_cast<UINT>(msg.wParam), !repeat))
+        continue;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
