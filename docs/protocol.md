@@ -103,11 +103,14 @@ Normal and checkbox items may have an `accelerator`, a key combination such as `
 
 ### Application menu
 
-The particle's menu bar. Every top-level item is a submenu; on macOS the first is the application menu, which the menu bar titles with the name of the host's executable (`neutron-wkwebview-host`) until particles get their own app bundles. Until a controller sets one, the host shows a default menu with Quit and the standard Edit commands, so copy and paste keys work; an empty array leaves only an application menu with Quit. On macOS the menu belongs to the app and shows whenever one of its windows is focused.
+The particle's menu bar. Every top-level item is a submenu.
 
-A role item is carried out by the host and never reported. Each has a default label and accelerator, which `label` and `accelerator` replace:
+- macOS: the menu belongs to the app and shows in the menu bar whenever one of its windows is focused. The first submenu is the application menu, titled by the menu bar with the app's name (the launcher runs the host from the particle's own app bundle; when its core.json sets `bundleHost`, documented in `crates/neutron-manager/src/lib.rs`). Until a controller sets a menu, the host shows a default one with Quit and the standard Edit commands, so copy and paste keys work; an empty array leaves only an application menu with Quit.
+- Windows and Linux: every window shows the menu as a bar above its page, and a click reports that window. Windows have no bar until a controller sets a menu; an empty array removes it. `Cmd` and `Super` accelerators are valid but bind no key.
 
-| Role | Does | macOS default |
+A role item is carried out by the host and never reported. Each has a default label and accelerator, which `label` and `accelerator` replace. On Windows and Linux, `about`, `hide`, `hideOthers`, and `unhide` are left out, along with separators that leave behind at the ends of a submenu or next to each other; the editing roles show their usual keys (Ctrl+C and so on), which the page handles itself; `quit` is Exit on Windows, with no key, and Quit (Ctrl+Q) on Linux.
+
+| Role | Does | macOS default (Windows and Linux use Ctrl, and F11 for full screen) |
 | --- | --- | --- |
 | `about` | Shows the standard About panel | About, no key |
 | `hide`, `hideOthers`, `unhide` | Hide the app, hide other apps, show all apps (macOS only; left out elsewhere) | Hide ⌘H, Hide Others ⌥⌘H, Show All |
@@ -116,7 +119,7 @@ A role item is carried out by the host and never reported. Each has a default la
 | `minimize`, `zoom`, `close`, `front` | The focused window; `front` brings all windows forward | ⌘M, none, ⌘W, none |
 | `togglefullscreen` | The focused window's full screen | ⌃⌘F |
 
-Without `label`, `about`, `hide`, and `quit` show the display name from `--neutron-name` ("Quit Chat"), or the bare words without it. A checkbox's state flips before `menu.clicked` reports it. To change labels, states, or enabled items, set the whole menu again.
+On macOS, without `label`, `about`, `hide`, and `quit` show the display name from `--neutron-name` ("Quit Chat"), or the bare words without it. A checkbox's state flips before `menu.clicked` reports it. To change labels, states, or enabled items, set the whole menu again.
 
 ## `particle://app`
 

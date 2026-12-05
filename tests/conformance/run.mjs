@@ -107,9 +107,11 @@ async function appMenuChecks(windowId) {
 	// [label, enabled, checked, key, modifiers, submenu]; '?' is not checked
 	// (whether Copy is enabled depends on the page's selection).
 	const shape = (items) => items.map((i) => (i.separator ? '-' : [i.label, i.enabled, i.checked, i.key, i.modifiers.join('+'), i.submenu ? shape(i.submenu) : null]))
+	const quit = process.platform === 'win32' ? [/^Exit$/, true, false, '', '', null] : [/^Quit( Conformance)?$/, true, false, 'q', cmd, null]
 	const expected = [
-		// Hosts that take --neutron-name may name the quit role after the app.
-		['App', true, false, '', '', [['About Conformance', true, false, '', '', null], '-', [/^Quit( Conformance)?$/, true, false, 'q', cmd, null]]],
+		// The about role is macOS-only, and so is naming quit after the app;
+		// Windows calls it Exit, with no key.
+		['App', true, false, '', '', process.platform === 'darwin' ? [['About Conformance', true, false, '', '', null], '-', quit] : [quit]],
 		[
 			'File', true, false, '', '',
 			[

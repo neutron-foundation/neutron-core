@@ -1,6 +1,7 @@
 #include "host.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -20,6 +21,10 @@
 #include "include/cef_stream.h"
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_browser_view_delegate.h"
+#include "include/views/cef_box_layout.h"
+#include "include/views/cef_menu_button.h"
+#include "include/views/cef_menu_button_delegate.h"
+#include "include/views/cef_panel.h"
 #include "include/views/cef_window.h"
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
@@ -153,6 +158,7 @@ CefRefPtr<CefMessageRouterBrowserSide> g_router;
 struct WindowEntry {
   CefRefPtr<CefBrowserView> view;
   CefRefPtr<CefWindow> window;  // set once the window exists
+  CefRefPtr<CefPanel> menu_bar;  // the application menu, above the page
 };
 std::map<int, WindowEntry> g_windows;
 int g_next_window = 1;
@@ -401,6 +407,10 @@ class Client : public CefClient,
   IMPLEMENT_REFCOUNTING(Client);
 };
 
+// The application menu (defined below, after the popup menu).
+void AttachMenuBar(int window_id);
+bool RunAppCommand(int window_id, int command);
+
 // Alloy style gives a bare web view: no Chrome tabs, shortcuts, or
 // browser windows that would bypass the Client and outlive the controller.
 class BrowserViewDelegate : public CefBrowserViewDelegate {
@@ -419,7 +429,19 @@ class WindowDelegate : public CefWindowDelegate {
 
   void OnWindowCreated(CefRefPtr<CefWindow> window) override {
     g_windows[id_].window = window;
+    // The menu bar row (hidden without an application menu), then the page.
+    CefBoxLayoutSettings column;
+    column.horizontal = false;
+    CefRefPtr<CefBoxLayout> layout = window->SetToBoxLayout(column);
+    CefRefPtr<CefPanel> bar = CefPanel::CreatePanel(nullptr);
+    CefBoxLayoutSettings row;
+    row.horizontal = true;
+    bar->SetToBoxLayout(row);
+    g_windows[id_].menu_bar = bar;
+    window->AddChildView(bar);
     window->AddChildView(view_);
+    layout->SetFlexForView(view_, 1);
+    AttachMenuBar(id_);
     window->SetTitle(title_);
     if (show_) {
       window->CenterWindow(size_);
@@ -442,6 +464,9 @@ class WindowDelegate : public CefWindowDelegate {
     return browser ? browser->GetHost()->TryCloseBrowser() : true;
   }
   CefSize GetPreferredSize(CefRefPtr<CefView>) override { return size_; }
+  bool OnAccelerator(CefRefPtr<CefWindow>, int command_id) override {
+    return RunAppCommand(id_, command_id);
+  }
 #if defined(__linux__)
   // Desktop files match windows by WM_CLASS on X11 and app_id on Wayland.
   bool GetLinuxWindowProperties(CefRefPtr<CefWindow>, CefLinuxWindowProperties& props) override {
@@ -579,6 +604,491 @@ CefRefPtr<PopupMenu> g_popup;
 void PopupMenu::ReleaseGlobal() {
   if (g_popup.get() == this)
     g_popup = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// menu.setApplicationMenu: a menu bar of buttons at the top of every window,
+// one per top-level submenu, and window accelerators for the items' keys.
+// The menu is host-wide; each window shows it and reports clicks as its own.
+
+struct Accel {
+  int key_code = 0;
+  bool shift = false, ctrl = false, alt = false;
+  std::string key;  // the protocol's lowercase name, for test.appMenu
+};
+
+struct AppItem {
+  enum Kind { kSeparator, kNormal, kCheckbox, kSubmenu, kRole } kind = kNormal;
+  std::string label, id, role;
+  bool enabled = true, checked = false;
+  bool has_accel = false;
+  bool bind = true;  // whether the accelerator is a window key, not only shown
+  Accel accel;
+  std::vector<AppItem> items;
+  int command = 0;
+};
+
+std::vector<AppItem> g_app_menu;
+std::vector<AppItem*> g_app_commands;  // command - MENU_ID_USER_FIRST -> item
+
+// Fills |out| from an accelerator such as "CmdOrCtrl+Shift+N" (see
+// docs/protocol.md). False when it is malformed. Cmd and Super have no key
+// here; |out_has_key| is false for them.
+bool ParseAccelerator(std::string text, Accel& out, bool& out_has_key) {
+  std::vector<std::string> parts;
+  bool plus_key = text.size() >= 2 && text.compare(text.size() - 2, 2, "++") == 0;
+  if (plus_key)
+    text.resize(text.size() - 2);
+  size_t start = 0;
+  if (!text.empty()) {
+    for (;;) {
+      size_t at = text.find('+', start);
+      parts.push_back(text.substr(start, at == std::string::npos ? std::string::npos : at - start));
+      if (at == std::string::npos)
+        break;
+      start = at + 1;
+    }
+  }
+  if (plus_key)
+    parts.push_back("+");
+  if (parts.empty() || parts.back().empty())
+    return false;
+  auto lower = [](std::string v) {
+    for (char& c : v)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v;
+  };
+  out_has_key = true;
+  for (size_t i = 0; i + 1 < parts.size(); ++i) {
+    std::string m = lower(parts[i]);
+    if (m == "cmdorctrl" || m == "commandorcontrol" || m == "ctrl" || m == "control")
+      out.ctrl = true;
+    else if (m == "alt" || m == "option")
+      out.alt = true;
+    else if (m == "shift")
+      out.shift = true;
+    else if (m == "cmd" || m == "command" || m == "super" || m == "meta")
+      out_has_key = false;
+    else
+      return false;
+  }
+  std::string key = lower(parts.back());
+  static const std::map<std::string, int> named = {
+      {"enter", 0x0D}, {"return", 0x0D}, {"tab", 0x09}, {"space", 0x20}, {"backspace", 0x08},
+      {"delete", 0x2E}, {"escape", 0x1B}, {"esc", 0x1B}, {"up", 0x26}, {"down", 0x28},
+      {"left", 0x25}, {"right", 0x27}, {"home", 0x24}, {"end", 0x23}, {"pageup", 0x21},
+      {"pagedown", 0x22}, {"plus", 0xBB}, {"+", 0xBB}};
+  static const std::map<std::string, std::string> aliases = {{"return", "enter"}, {"esc", "escape"}, {"+", "plus"}};
+  if (auto it = named.find(key); it != named.end()) {
+    out.key_code = it->second;
+    out.key = aliases.count(key) ? aliases.at(key) : key;
+    return true;
+  }
+  if (key.size() >= 2 && key[0] == 'f' && key.find_first_not_of("0123456789", 1) == std::string::npos) {
+    int n = std::stoi(key.substr(1));
+    if (n < 1 || n > 24)
+      return false;
+    out.key_code = 0x70 + n - 1;
+    out.key = key;
+    return true;
+  }
+  if (key.size() != 1)
+    return false;
+  char c = key[0];
+  static const std::map<char, int> punctuation = {
+      {'=', 0xBB}, {'-', 0xBD}, {',', 0xBC}, {'.', 0xBE}, {'/', 0xBF}, {';', 0xBA},
+      {'\'', 0xDE}, {'[', 0xDB}, {']', 0xDD}, {'\\', 0xDC}, {'`', 0xC0}};
+  if (c >= 'a' && c <= 'z')
+    out.key_code = 'A' + (c - 'a');
+  else if (c >= '0' && c <= '9')
+    out.key_code = c;
+  else if (punctuation.count(c))
+    out.key_code = punctuation.at(c);
+  else
+    return false;
+  out.key = key;
+  return true;
+}
+
+// Roles this host carries out. about, hide, hideOthers, and unhide are
+// macOS-only and leave their item out. Edit roles show their usual keys,
+// which the page already handles; the others bind them.
+struct RoleDef {
+  const char* label;
+  const char* accelerator;
+  bool bind;
+};
+const std::map<std::string, RoleDef>& Roles() {
+#if defined(_WIN32)
+  static const std::map<std::string, RoleDef> roles = {
+      {"quit", {"Exit", "", true}},
+      {"redo", {"Redo", "Ctrl+Y", false}},
+#else
+  static const std::map<std::string, RoleDef> roles = {
+      {"quit", {"Quit", "Ctrl+Q", true}},
+      {"redo", {"Redo", "Ctrl+Shift+Z", false}},
+#endif
+      {"about", {nullptr, "", false}},
+      {"hide", {nullptr, "", false}},
+      {"hideOthers", {nullptr, "", false}},
+      {"unhide", {nullptr, "", false}},
+      {"undo", {"Undo", "Ctrl+Z", false}},
+      {"cut", {"Cut", "Ctrl+X", false}},
+      {"copy", {"Copy", "Ctrl+C", false}},
+      {"paste", {"Paste", "Ctrl+V", false}},
+      {"pasteAndMatchStyle", {"Paste and Match Style", "Ctrl+Shift+V", false}},
+      {"delete", {"Delete", "", false}},
+      {"selectAll", {"Select All", "Ctrl+A", false}},
+      {"minimize", {"Minimize", "Ctrl+M", true}},
+      {"zoom", {"Zoom", "", true}},
+      {"close", {"Close Window", "Ctrl+W", true}},
+      {"front", {"Bring All to Front", "", true}},
+      {"togglefullscreen", {"Toggle Full Screen", "F11", true}},
+  };
+  return roles;
+}
+
+bool SetAccel(AppItem& item, const std::string& text, std::string& error) {
+  Accel accel;
+  bool has_key = true;
+  if (!ParseAccelerator(text, accel, has_key)) {
+    error = "bad accelerator \"" + text + "\"";
+    return false;
+  }
+  item.accel = accel;
+  item.has_accel = has_key;
+  return true;
+}
+
+// Drops separators left first, last, or doubled by left-out items.
+void TidySeparators(std::vector<AppItem>& items) {
+  std::vector<AppItem> out;
+  for (AppItem& item : items) {
+    if (item.kind == AppItem::kSeparator && (out.empty() || out.back().kind == AppItem::kSeparator))
+      continue;
+    out.push_back(std::move(item));
+  }
+  if (!out.empty() && out.back().kind == AppItem::kSeparator)
+    out.pop_back();
+  items = std::move(out);
+}
+
+bool ParseAppItems(CefRefPtr<CefListValue> list, int depth, int& count, std::vector<AppItem>& out,
+                   std::string& error) {
+  if (depth > 4) {
+    error = "menus nest at most 4 deep";
+    return false;
+  }
+  for (size_t i = 0; i < list->GetSize(); ++i) {
+    if (++count > 256) {
+      error = "a menu has at most 256 items";
+      return false;
+    }
+    Dict d = list->GetType(i) == VTYPE_DICTIONARY ? list->GetDictionary(i) : nullptr;
+    if (!d) {
+      error = "menu items must be objects";
+      return false;
+    }
+    std::string type = d->GetType("type") == VTYPE_STRING ? d->GetString("type").ToString() : "normal";
+    AppItem item;
+    if (type == "separator") {
+      item.kind = AppItem::kSeparator;
+      out.push_back(std::move(item));
+      continue;
+    }
+    item.enabled = d->GetType("enabled") != VTYPE_BOOL || d->GetBool("enabled");
+    bool has_label = d->GetType("label") == VTYPE_STRING;
+    if (has_label)
+      item.label = d->GetString("label").ToString();
+    std::string accel_text;
+    if (d->HasKey("accelerator")) {
+      if (d->GetType("accelerator") != VTYPE_STRING) {
+        error = "bad accelerator";
+        return false;
+      }
+      accel_text = d->GetString("accelerator").ToString();
+    }
+    if (d->HasKey("role")) {
+      std::string role = d->GetType("role") == VTYPE_STRING ? d->GetString("role").ToString() : "";
+      auto it = Roles().find(role);
+      if (it == Roles().end()) {
+        error = "unknown menu role \"" + role + "\"";
+        return false;
+      }
+      item.kind = AppItem::kRole;
+      item.role = role;
+      if (!has_label && it->second.label)
+        item.label = it->second.label;
+      item.bind = it->second.bind;
+      if (!accel_text.empty()) {
+        item.bind = true;
+        if (!SetAccel(item, accel_text, error))
+          return false;
+      } else if (*it->second.accelerator && !SetAccel(item, it->second.accelerator, error)) {
+        return false;
+      }
+      if (it->second.label)  // macOS-only roles are left out
+        out.push_back(std::move(item));
+      continue;
+    }
+    if (!has_label) {
+      error = "menu item without a label";
+      return false;
+    }
+    if (d->HasKey("submenu")) {
+      if (d->GetType("submenu") != VTYPE_LIST) {
+        error = "submenu must be an array";
+        return false;
+      }
+      item.kind = AppItem::kSubmenu;
+      if (!ParseAppItems(d->GetList("submenu"), depth + 1, count, item.items, error))
+        return false;
+      out.push_back(std::move(item));
+      continue;
+    }
+    if (d->GetType("id") != VTYPE_STRING || d->GetString("id").empty() ||
+        d->GetString("id").ToString().size() > 128) {
+      error = "menu item \"" + item.label + "\" needs an id";
+      return false;
+    }
+    item.id = d->GetString("id").ToString();
+    if (type == "checkbox") {
+      item.kind = AppItem::kCheckbox;
+      item.checked = d->GetType("checked") == VTYPE_BOOL && d->GetBool("checked");
+    } else if (type != "normal") {
+      error = "unknown menu item type \"" + type + "\"";
+      return false;
+    }
+    if (!accel_text.empty() && !SetAccel(item, accel_text, error))
+      return false;
+    out.push_back(std::move(item));
+  }
+  TidySeparators(out);
+  return true;
+}
+
+void NumberCommands(std::vector<AppItem>& items) {
+  for (AppItem& item : items) {
+    if (item.kind == AppItem::kSeparator)
+      continue;
+    item.command = MENU_ID_USER_FIRST + static_cast<int>(g_app_commands.size());
+    g_app_commands.push_back(&item);
+    NumberCommands(item.items);
+  }
+}
+
+// The window an accelerator or a test click belongs to when none is known:
+// the active one, if it is this host's.
+int ActiveWindowId() {
+  for (auto& [id, entry] : g_windows)
+    if (entry.window && entry.window->IsActive())
+      return id;
+  return 0;
+}
+
+void RunRole(int window_id, const std::string& role) {
+  if (role == "quit") {
+    Quit();
+    return;
+  }
+  if (role == "front") {
+    for (auto& [id, entry] : g_windows)
+      if (entry.window)
+        entry.window->Show();
+    return;
+  }
+  auto it = g_windows.find(window_id ? window_id : ActiveWindowId());
+  if (it == g_windows.end() || !it->second.window)
+    return;
+  CefRefPtr<CefWindow> window = it->second.window;
+  CefRefPtr<CefBrowser> browser = it->second.view->GetBrowser();
+  CefRefPtr<CefFrame> frame = browser ? browser->GetFocusedFrame() : nullptr;
+  if (role == "minimize")
+    window->Minimize();
+  else if (role == "zoom")
+    window->IsMaximized() ? window->Restore() : window->Maximize();
+  else if (role == "close")
+    window->Close();
+  else if (role == "togglefullscreen")
+    window->SetFullscreen(!window->IsFullscreen());
+  else if (!frame)
+    return;
+  else if (role == "undo")
+    frame->Undo();
+  else if (role == "redo")
+    frame->Redo();
+  else if (role == "cut")
+    frame->Cut();
+  else if (role == "copy")
+    frame->Copy();
+  else if (role == "paste")
+    frame->Paste();
+  else if (role == "pasteAndMatchStyle")
+    frame->PasteAndMatchStyle();
+  else if (role == "delete")
+    frame->Delete();
+  else if (role == "selectAll")
+    frame->SelectAll();
+}
+
+bool RunAppCommand(int window_id, int command) {
+  size_t i = static_cast<size_t>(command - MENU_ID_USER_FIRST);
+  if (command < MENU_ID_USER_FIRST || i >= g_app_commands.size())
+    return false;
+  AppItem* item = g_app_commands[i];
+  if (!item->enabled || item->kind == AppItem::kSubmenu || item->kind == AppItem::kSeparator)
+    return true;
+  if (item->kind == AppItem::kRole) {
+    RunRole(window_id, item->role);
+    return true;
+  }
+  Dict params = NewDict();
+  params->SetString("id", item->id);
+  if (item->kind == AppItem::kCheckbox) {
+    item->checked = !item->checked;
+    params->SetBool("checked", item->checked);
+  }
+  if (!window_id)
+    window_id = ActiveWindowId();
+  if (window_id)
+    params->SetInt("windowId", window_id);
+  Channel::Get()->Event("menu.clicked", params);
+  return true;
+}
+
+class AppMenuDelegate : public CefMenuModelDelegate {
+ public:
+  explicit AppMenuDelegate(int window_id) : window_id_(window_id) {}
+  void ExecuteCommand(CefRefPtr<CefMenuModel>, int command, cef_event_flags_t) override {
+    RunAppCommand(window_id_, command);
+  }
+
+ private:
+  int window_id_;
+  IMPLEMENT_REFCOUNTING(AppMenuDelegate);
+};
+
+void FillModel(CefRefPtr<CefMenuModel> model, const std::vector<AppItem>& items) {
+  for (const AppItem& item : items) {
+    switch (item.kind) {
+      case AppItem::kSeparator:
+        model->AddSeparator();
+        continue;
+      case AppItem::kSubmenu:
+        FillModel(model->AddSubMenu(item.command, item.label), item.items);
+        break;
+      case AppItem::kCheckbox:
+        model->AddCheckItem(item.command, item.label);
+        model->SetChecked(item.command, item.checked);
+        break;
+      default:
+        model->AddItem(item.command, item.label);
+    }
+    model->SetEnabled(item.command, item.enabled);
+    if (item.has_accel)
+      model->SetAccelerator(item.command, item.accel.key_code, item.accel.shift, item.accel.ctrl,
+                            item.accel.alt);
+  }
+}
+
+// One top-level submenu's button: opens the submenu below itself.
+class MenuBarButton : public CefMenuButtonDelegate {
+ public:
+  MenuBarButton(int window_id, size_t index) : window_id_(window_id), index_(index) {}
+  void OnMenuButtonPressed(CefRefPtr<CefMenuButton> button, const CefPoint&,
+                           CefRefPtr<CefMenuButtonPressedLock>) override {
+    if (index_ >= g_app_menu.size())
+      return;
+    CefRefPtr<CefMenuModel> model = CefMenuModel::CreateMenuModel(new AppMenuDelegate(window_id_));
+    FillModel(model, g_app_menu[index_].items);
+    CefPoint below(0, button->GetBounds().height);
+    button->ConvertPointToScreen(below);
+    button->ShowMenu(model, below, CEF_MENU_ANCHOR_TOPLEFT);
+  }
+  void OnButtonPressed(CefRefPtr<CefButton>) override {}
+
+ private:
+  int window_id_;
+  size_t index_;
+  IMPLEMENT_REFCOUNTING(MenuBarButton);
+};
+
+void BindAccelerators(CefRefPtr<CefWindow> window, const std::vector<AppItem>& items) {
+  for (const AppItem& item : items) {
+    if (item.has_accel && item.bind && item.enabled)
+      window->SetAccelerator(item.command, item.accel.key_code, item.accel.shift, item.accel.ctrl,
+                             item.accel.alt, true);
+    if (item.enabled)
+      BindAccelerators(window, item.items);
+  }
+}
+
+// Shows the current application menu in a window, or hides its bar.
+void AttachMenuBar(int window_id) {
+  WindowEntry& entry = g_windows[window_id];
+  if (!entry.window || !entry.menu_bar)
+    return;
+  entry.menu_bar->RemoveAllChildViews();
+  entry.window->RemoveAllAccelerators();
+  for (size_t i = 0; i < g_app_menu.size(); ++i) {
+    CefRefPtr<CefMenuButton> button =
+        CefMenuButton::CreateMenuButton(new MenuBarButton(window_id, i), g_app_menu[i].label);
+    button->SetEnabled(g_app_menu[i].enabled);
+    button->SetInkDropEnabled(true);
+    entry.menu_bar->AddChildView(button);
+  }
+  BindAccelerators(entry.window, g_app_menu);
+  entry.menu_bar->SetVisible(!g_app_menu.empty());
+  entry.window->Layout();
+}
+
+bool SetApplicationMenu(CefRefPtr<CefListValue> list, std::string& error) {
+  std::vector<AppItem> menu;
+  int count = 0;
+  if (!ParseAppItems(list, 1, count, menu, error))
+    return false;
+  for (const AppItem& item : menu) {
+    if (item.kind != AppItem::kSubmenu) {
+      error = "every top-level item of the application menu must be a submenu";
+      return false;
+    }
+  }
+  g_app_menu = std::move(menu);
+  g_app_commands.clear();
+  NumberCommands(g_app_menu);
+  for (auto& [id, entry] : g_windows)
+    AttachMenuBar(id);
+  return true;
+}
+
+// test.appMenu: the menu as this host shows it.
+CefRefPtr<CefListValue> DescribeAppMenu(const std::vector<AppItem>& items) {
+  CefRefPtr<CefListValue> list = CefListValue::Create();
+  for (const AppItem& item : items) {
+    Dict d = NewDict();
+    if (item.kind == AppItem::kSeparator) {
+      d->SetBool("separator", true);
+    } else {
+      d->SetString("label", item.label);
+      d->SetBool("enabled", item.enabled);
+      d->SetBool("checked", item.checked);
+      d->SetString("key", item.has_accel ? item.accel.key : "");
+      CefRefPtr<CefListValue> mods = CefListValue::Create();
+      if (item.has_accel) {
+        if (item.accel.alt)
+          mods->SetString(mods->GetSize(), "alt");
+        if (item.accel.ctrl)
+          mods->SetString(mods->GetSize(), "ctrl");
+        if (item.accel.shift)
+          mods->SetString(mods->GetSize(), "shift");
+      }
+      d->SetList("modifiers", mods);
+      if (item.kind == AppItem::kSubmenu)
+        d->SetList("submenu", DescribeAppMenu(item.items));
+    }
+    list->SetDictionary(list->GetSize(), d);
+  }
+  return list;
 }
 
 class FileDialogCallback : public CefRunFileDialogCallback {
@@ -732,6 +1242,38 @@ void HandleRequest(int id, const std::string& method, Dict p) {
     }
     g_popup = popup;
     entry.window->ShowMenu(model, point, CEF_MENU_ANCHOR_TOPLEFT);
+  } else if (method == "menu.setApplicationMenu") {
+    std::string error;
+    if (p->GetType("menu") != VTYPE_LIST) {
+      ch->Fail(id, "bad_params", "menu must be an array");
+    } else if (!SetApplicationMenu(p->GetList("menu"), error)) {
+      ch->Fail(id, "bad_params", error);
+    } else {
+      ch->Respond(id, nullptr);
+    }
+  } else if (method == "test.appMenu" && g_test_hooks) {
+    Dict result = NewDict();
+    result->SetList("menu", DescribeAppMenu(g_app_menu));
+    ch->Respond(id, result);
+  } else if (method == "test.clickAppMenu" && g_test_hooks) {
+    const std::vector<AppItem>* items = &g_app_menu;
+    AppItem* item = nullptr;
+    CefRefPtr<CefListValue> path = p->GetType("path") == VTYPE_LIST ? p->GetList("path") : nullptr;
+    for (size_t i = 0; path && i < path->GetSize(); ++i) {
+      int index = path->GetType(i) == VTYPE_INT ? path->GetInt(i) : -1;
+      if (index < 0 || static_cast<size_t>(index) >= items->size()) {
+        item = nullptr;
+        break;
+      }
+      item = const_cast<AppItem*>(&(*items)[index]);
+      items = &item->items;
+    }
+    if (!item) {
+      ch->Fail(id, "bad_params", "no item at that path");
+      return;
+    }
+    RunAppCommand(0, item->command);
+    ch->Respond(id, nullptr);
   } else if (method == "test.evaluate" && g_test_hooks) {
     if (!need_browser(browser))
       return;
@@ -862,7 +1404,7 @@ void App::OnContextInitialized() {
   Channel::Get()->Start(HandleRequest, [] { Quit(); });
 
   CefRefPtr<CefListValue> caps = CefListValue::Create();
-  const char* names[] = {"window", "webview", "ipc", "dialog", "menu", "devtools"};
+  const char* names[] = {"window", "webview", "ipc", "dialog", "menu", "app-menu", "devtools"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
     caps->SetString(i, names[i]);
   if (g_test_hooks)
