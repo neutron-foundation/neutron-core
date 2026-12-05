@@ -44,32 +44,32 @@ A channel (for example `stable`) is published as two files next to each other:
 | --- | --- |
 | `format` | Always `1`. Other values are refused. |
 | `channel` | Channel name. The client checks it, so a manifest for one channel cannot be served as another. |
-| `serial` | Increases with every published manifest. Clients refuse a serial lower than the last one they accepted, and a different manifest with the same serial. |
-| `issued` | When it was signed. Informational. |
-| `expires` | The manifest is refused once `now >= expires`. Publish a new one, with a higher serial, before then (for example, re-sign weekly with a 14-day expiry). This limits how long an attacker can serve a stale manifest that hides a revocation. |
-| `cores[].engine`, `version` | Must match the archive's `core.json`. `version` is a dotted number (`EngineVersion`). |
+| `serial` | Increases with every published manifest. Clients refuse a serial lower than the last one they accepted, and a different manifest with the same serial. `2^64 - 1` is refused. |
+| `issued` | When it was signed. Required. Refused when more than 1 hour ahead of the client's clock, or more than 30 days (`MAX_VALIDITY`) before `expires`. |
+| `expires` | The manifest is refused once `now >= expires`. Publish a new one, with a higher serial, before then (for example, re-sign weekly with a 14-day expiry). The client never treats its clock as earlier than the `issued` of the last manifest it accepted, so setting the clock back does not revive expired manifests. This limits how long an attacker can serve a stale manifest that hides a revocation. |
+| `cores[].engine`, `version` | Must match the archive's `core.json`. `engine` is lowercase letters, digits, `_` and `-`. `version` is dot-separated decimal numbers without leading zeros, so each version has one spelling. An engine and version may appear only once (`1.0` and `1.0.0` count as the same). |
 | `cores[].archives` | Archive per platform: `linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`, `windows-x64`, `windows-arm64`. |
 | `cores[].rollout` | Percentage (0 to 100) of machines offered the release. Default 100. `0` halts the rollout and rolls back machines that already took it. |
 | `cores[].insecure` | Revoked. Never installed or selected. Reported when installed, so the CLI warns. Default false. |
 | `cores[].advisory` | Optional text shown with the warning. |
-| `particles[]` | `id` (reverse-DNS particle ID), `version`, and the archive fields `url`, `sha256`, `size`. |
-| `url` | `https://` only. `file://` is accepted for tests and local mirrors. Redirects to `http://` are refused. |
+| `particles[]` | `id` (reverse-DNS particle ID, once each), `version`, and the archive fields `url`, `sha256`, `size`. |
+| `url` | `https://` only. `file://` is accepted only after the caller enables it with `allow_file_urls(true)`, for tests and local mirrors. Redirects to `http://` are refused. |
 | `sha256` | SHA-256 of the archive, 64 lowercase hex characters. |
 | `size` | Archive size in bytes. |
 
-Unknown fields are ignored, so later minor additions need no format bump.
+Unknown fields in `cores[]` entries are refused, so a misspelled `insecure` or `rollout` cannot silently mean secure and fully rolled out. Unknown fields elsewhere are ignored.
 
 ## Signature file
 
 ```json
 {
   "signatures": [
-    { "key": "<64 hex: Ed25519 public key>", "sig": "<128 hex: Ed25519 signature over the manifest bytes>" }
+    { "key": "<64 hex: Ed25519 public key>", "sig": "<128 hex: Ed25519 signature over the context and the manifest bytes>" }
   ]
 }
 ```
 
-Signatures are Ed25519 (RFC 8032, checked with strict verification) over the manifest file's exact bytes, with no canonicalization. Clients ship a set of trusted public keys. A manifest is accepted if any entry whose `key` is trusted verifies. Entries by unknown keys are ignored, so several keys can sign during a key rotation. The errors are:
+Signatures are Ed25519 (RFC 8032, checked with strict verification) over the ASCII context string `neutron-update manifest v1`, a NUL byte, and then the manifest file's exact bytes, with no canonicalization. The context means a signature the same key made for anything else never verifies as a manifest signature. The signature file may be at most 64 KiB, and each trusted key is verified at most once however many entries name it. Clients ship a set of trusted public keys. A manifest is accepted if any entry whose `key` is trusted verifies. Entries by unknown keys are ignored, so several keys can sign during a key rotation. The errors are:
 
 - no entry by a trusted key: *unknown key*;
 - a trusted key's entry that does not verify: *bad signature*;
@@ -84,16 +84,17 @@ Keys are written as hex: public keys are 32 bytes, secret keys are the 32-byte E
 After accepting a manifest, the client stores its serial and SHA-256 in a per-channel state file:
 
 ```json
-{ "serial": 42, "sha256": "<hex of the manifest bytes>" }
+{ "serial": 42, "sha256": "<hex of the manifest bytes>", "issued": 1800000000 }
 ```
 
-The client refuses a later manifest whose serial is lower, or equal but with different bytes. Re-fetching the identical manifest is fine. A rejected manifest never changes the state file. Keep the state file next to the store it governs: per machine for the per-machine core store, where only administrators can write it.
+Reading, verifying, and writing the state file happen under a lock on a sibling `.lock` file, so two concurrent updates cannot move the serial backward. The client refuses a later manifest whose serial is lower, or equal but with different bytes. Re-fetching the identical manifest is fine. A rejected manifest never changes the state file. Keep the state file next to the store it governs: per machine for the per-machine core store, where only administrators can write it.
 
 ## Download and install
 
+1. Create a private temporary directory under the work directory. The work directory must be owned by this user (or root) and not writable by group or others; otherwise the install is refused, because someone who can write it could swap a verified download.
 1. Download the archive into a temporary file, streaming it through SHA-256. Reading stops one byte past the expected `size`.
 2. Refuse it if the size or the hash differs. Nothing is extracted before both match.
-3. Extract the `.tar.gz` into a fresh temporary directory. Only regular files, directories, and relative symlinks that stay inside the archive are accepted. Extraction refuses:
+3. Extract the `.tar.gz` from the already open, verified file (never reopened by path) into a fresh temporary directory. Only regular files, directories, and relative symlinks that stay inside the archive are accepted. Extraction refuses:
    - absolute paths and `..` components;
    - writing through a symlink;
    - symlinks whose target is absolute, climbs above the archive root, or has `..` after a name;
@@ -101,7 +102,7 @@ The client refuses a later manifest whose serial is lower, or equal but with dif
    - duplicate entries.
 
    File modes become 0644, or 0755 if any execute bit was set. setuid, setgid, and sticky bits are dropped.
-4. Cores: the archive root must hold a `core.json` whose `engine` and `version` equal the release's. It is then installed with `Store::install_dir`, which copies it and renames it into place atomically and leaves it read-only. Particles: the archive root must hold a `particle.json` whose `id` equals the release's. It is renamed into place over the previous version.
+4. Cores: the archive root must hold a `core.json` whose `engine` and `version` equal the release's. It is then installed with `Store::install_dir`, which copies it and renames it into place atomically and leaves it read-only. Particles: the archive root must hold a `particle.json` whose `id` and `version` equal the release's. It is renamed into place over the previous version.
 5. Temporary files and directories are removed on every path, success or failure.
 
 Insecure releases are refused before anything is downloaded.
@@ -116,13 +117,14 @@ bucket = big-endian u64 of SHA-256("neutron-rollout\0" || machineId || "\0" || e
 
 The machine is in the rollout when `bucket < rollout`. The bucket is stable per machine and release, and independent across releases. Raising the percentage only adds machines.
 
-For each (engine, major version) with an installed core, the client targets the newest release of that major that is not `insecure`, has an archive for this platform, and includes this machine. Updates never cross a major version: particles ask for majors (`^156`), and a new major is a new install the user or particle requests.
+For each (engine, major version) with an installed core, the client targets the newest release of that major that is not `insecure`, has an archive for this platform, and includes this machine. When the machine has an insecure core of that major, the rollout percentage is ignored, so the fix reaches it at once. Updates never cross a major version: particles ask for majors (`^156`), and a new major is a new install the user or particle requests.
 
 - If the target is newer than every installed version of that major, the client installs it. Older versions stay installed, so the previous one is available for rollback.
 - If the newest installed version is halted (`rollout: 0`) or `insecure`, and the target is older, the client installs the target if it is missing, then removes the pulled versions. `Store::resolve` then picks the target. A lowered but nonzero rollout does not roll back machines that already have the release.
+- Every installed `insecure` core, whatever its version, is removed once a good core of the same engine and major is installed or planned: the target, or else the newest installed version that is not pulled.
 - A newer installed core that the channel does not list is left alone.
 
-Installed cores that the manifest marks `insecure` are reported with their advisory, so the CLI warns and the launcher can refuse them.
+`record_revocations(root, manifest)` adds the manifest's insecure releases to `revoked.json` in a store root, a JSON array of core directory names. Call it with every accepted manifest. Entries are never removed. `Store::resolve` skips every core listed there, so the launcher refuses a revoked core even offline and when no good copy is installed; its error names the core as revoked. `insecure_installed` lists installed insecure cores with their advisory, so the CLI can warn.
 
 ## Usage tracking and garbage collection
 
@@ -136,6 +138,17 @@ Entries older than 14 days are pruned when the file is written. An installed cor
 
 - no particle used it in the last 14 days;
 - it is not the newest installed version of its engine's major version;
-- it is not that major's rollback version: the newest older installed version that the manifest (if given) does not mark insecure or halted.
+- it is not that major's rollback version: the newest older installed version that the manifest does not mark insecure or halted.
+
+`collect_garbage` requires a verified manifest, so an attacker who blocks the manifest fetch cannot make it keep an insecure core as the rollback copy and delete the good one. A usage file that exists but cannot be read or parsed stops collection instead of counting as no use. Uses more than a day in the future are ignored, so a bogus timestamp cannot pin a core forever.
 
 Removal uses `Store::remove`. A core in the per-machine store that the caller cannot remove (no administrator rights) is reported as failed rather than aborting the collection.
+
+## Known gaps
+
+- "In use" is a launch timestamp in the caller's data directory. A particle that has run for more than 14 days, or one another user started from the per-machine store, does not keep its core from collection or rollback. A per-core lock that the launcher holds while a particle runs is planned.
+- A core from another channel (for example beta, after switching to stable) is not tracked: the channel each core came from is not recorded.
+- Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
+- Particle installs keep no rollback copy, and refuse nothing older than the installed version.
+- Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
+- Nothing in the `neutron` CLI calls this crate yet.

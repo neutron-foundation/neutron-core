@@ -51,7 +51,9 @@ pub fn record_use(data_dir: &Path, particle_id: &str, core: &CoreInfo, now: u64)
 }
 
 /// The latest use of each core directory name across all particles under
-/// `data_dir`. Unreadable files are skipped.
+/// `data_dir`. A particle directory without a usage file is skipped; one
+/// whose usage file cannot be read or parsed is an error, so garbage
+/// collection never treats an unknown use as no use.
 pub fn read_usage(data_dir: &Path) -> io::Result<HashMap<String, u64>> {
     let mut out: HashMap<String, u64> = HashMap::new();
     let entries = match fs::read_dir(data_dir.join("particles")) {
@@ -60,8 +62,14 @@ pub fn read_usage(data_dir: &Path) -> io::Result<HashMap<String, u64>> {
         Err(e) => return Err(e),
     };
     for entry in entries.flatten() {
-        let Ok(bytes) = fs::read(entry.path().join("core-usage.json")) else { continue };
-        let Ok(usage) = serde_json::from_slice::<UsageFile>(&bytes) else { continue };
+        let path = entry.path().join("core-usage.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        let usage = serde_json::from_slice::<UsageFile>(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
         for (name, t) in usage.cores {
             let slot = out.entry(name).or_insert(0);
             *slot = (*slot).max(t);
@@ -106,7 +114,11 @@ pub fn gc_candidates(installed: &[InstalledCore], usage: &HashMap<String, u64>, 
         .iter()
         .filter(|c| {
             let Some(v) = version(c) else { return false };
-            let recently_used = usage.get(&InstalledCore::dir_name(&c.info)).is_some_and(|t| now.saturating_sub(*t) < max_age);
+            // A use more than a day in the future is ignored, so a bogus
+            // timestamp cannot pin a core forever.
+            let recently_used = usage
+                .get(&InstalledCore::dir_name(&c.info))
+                .is_some_and(|t| *t <= now.saturating_add(24 * 60 * 60) && now.saturating_sub(*t) < max_age);
             !recently_used && newest.get(&key(c)) != Some(&v) && rollback.get(&key(c)) != Some(&v)
         })
         .cloned()
@@ -122,10 +134,12 @@ pub struct GcReport {
 }
 
 /// Removes every [`gc_candidates`] core (with [`GC_AGE`]) from the store.
-pub fn collect_garbage(store: &Store, data_dir: &Path, now: u64, manifest: Option<&Manifest>) -> io::Result<GcReport> {
+/// Needs a verified manifest: without one an insecure core could be kept as
+/// the rollback copy while the only good one is removed.
+pub fn collect_garbage(store: &Store, data_dir: &Path, now: u64, manifest: &Manifest) -> io::Result<GcReport> {
     let usage = read_usage(data_dir)?;
     let mut report = GcReport::default();
-    for core in gc_candidates(&store.list(), &usage, now, GC_AGE, manifest) {
+    for core in gc_candidates(&store.list(), &usage, now, GC_AGE, Some(manifest)) {
         match store.remove(&core) {
             Ok(()) => report.removed.push(core),
             Err(e) => report.failed.push((core, e)),
@@ -206,12 +220,26 @@ mod tests {
         // system (newest of its major).
         assert_eq!(versions(&candidates), vec!["chromium-156.0.2.1"]);
 
-        let report = collect_garbage(&store, &data, NOW, None).unwrap();
+        let key = crate::SecretKey::generate();
+        let m = manifest_json("stable", 1, NOW + DAY, vec![]);
+        let m = crate::verify_manifest(&m, &crate::sign_manifest(&m, &[&key]), &[key.public()], "stable", NOW, None).unwrap();
+        let report = collect_garbage(&store, &data, NOW, &m).unwrap();
         assert_eq!(versions(&report.removed), vec!["chromium-156.0.2.1"]);
         assert!(report.failed.is_empty());
         assert_eq!(store.list().len(), 6);
         // Nothing more to collect on a second run.
-        assert!(collect_garbage(&store, &data, NOW, None).unwrap().removed.is_empty());
+        assert!(collect_garbage(&store, &data, NOW, &m).unwrap().removed.is_empty());
+
+        // A use far in the future does not keep a core.
+        install(&tmp, &store, "chromium", "156.0.0.1");
+        let mut far = read_usage(&data).unwrap();
+        far.insert("chromium-156.0.0.1".into(), u64::MAX);
+        assert_eq!(versions(&gc_candidates(&store.list(), &far, NOW, GC_AGE, None)), vec!["chromium-156.0.0.1"]);
+
+        // An unreadable usage file stops collection instead of counting as unused.
+        fs::write(usage_file(&data, "com.example.old").unwrap(), "{ truncated").unwrap();
+        assert!(collect_garbage(&store, &data, NOW, &m).is_err());
+        assert_eq!(store.list().len(), 7);
     }
 
     #[test]
@@ -222,7 +250,7 @@ mod tests {
             install(&tmp, &store, "chromium", v);
         }
         let key = crate::SecretKey::generate();
-        let m = manifest_json("stable", 1, u64::MAX, vec![core_release("chromium", "156.0.2.1", 100, true)]);
+        let m = manifest_json("stable", 1, 86_400, vec![core_release("chromium", "156.0.2.1", 100, true)]);
         let m = crate::verify_manifest(&m, &crate::sign_manifest(&m, &[&key]), &[key.public()], "stable", 0, None).unwrap();
         let candidates = gc_candidates(&store.list(), &HashMap::new(), NOW, GC_AGE, Some(&m));
         // 156.0.1.1 becomes the rollback version; the insecure one goes.

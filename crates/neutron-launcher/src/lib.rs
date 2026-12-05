@@ -166,7 +166,14 @@ pub fn resolve_runtime(particle: &Particle, store: &Store) -> Result<Option<Inst
 fn resolve_any(reqs: &[EngineRequirement], store: &Store) -> Result<InstalledCore, String> {
     store.resolve(reqs).ok_or_else(|| {
         let wanted: Vec<String> = reqs.iter().map(|e| format!("{} {}", e.engine, e.range)).collect();
-        let have: Vec<String> = store.list().iter().map(|c| format!("{} {}", c.info.engine, c.info.version)).collect();
+        let have: Vec<String> = store
+            .list()
+            .iter()
+            .map(|c| {
+                let revoked = if Store::is_revoked(c) { " (revoked as insecure)" } else { "" };
+                format!("{} {}{revoked}", c.info.engine, c.info.version)
+            })
+            .collect();
         format!(
             "no installed core satisfies {} (installed: {}); install one with `neutron cores install`",
             wanted.join(" or "),

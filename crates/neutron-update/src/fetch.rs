@@ -1,29 +1,38 @@
 //! Downloading, verifying, safely extracting, and installing archives.
 
-use crate::manifest::{Archive, CoreRelease, Manifest, ParticleRelease};
+use crate::manifest::{file_urls_allowed, Archive, CoreRelease, Manifest, ParticleRelease};
 use crate::{accept_manifest, Error, PublicKey, Result};
 use neutron_manager::{read_core, InstalledCore, Store};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
-/// Largest manifest or signature file [`fetch_manifest`] reads.
+/// Largest manifest file [`fetch_manifest`] reads.
 const MAX_MANIFEST: u64 = 16 << 20;
 
-fn open_url(url: &str) -> Result<Box<dyn Read>> {
+/// Whole-request limit for manifests and signature files.
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Whole-request limit for archives; cores are hundreds of megabytes.
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Opens a URL for reading. `total` bounds the whole request, body
+/// included, so a server that stops sending cannot stall the updater.
+fn open_url(url: &str, total: Duration) -> Result<Box<dyn Read>> {
     if url.starts_with("https://") {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .https_only(true)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(total))
+            .timeout_global(Some(total))
             .build()
             .into();
         let response = agent.get(url).call().map_err(|e| Error::Download(format!("{url}: {e}")))?;
         Ok(Box::new(response.into_body().into_reader()))
-    } else if let Some(path) = file_url_path(url) {
+    } else if let Some(path) = file_url_path(url).filter(|_| file_urls_allowed()) {
         Ok(Box::new(fs::File::open(&path).map_err(|e| Error::Download(format!("{}: {e}", path.display())))?))
     } else {
         Err(Error::UnsupportedUrl(url.into()))
@@ -48,7 +57,7 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
 /// Reads a whole URL into memory, refusing more than `max` bytes.
 pub fn fetch_bytes(url: &str, max: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    open_url(url)?.take(max + 1).read_to_end(&mut out).map_err(|e| Error::Download(format!("{url}: {e}")))?;
+    open_url(url, MANIFEST_TIMEOUT)?.take(max + 1).read_to_end(&mut out).map_err(|e| Error::Download(format!("{url}: {e}")))?;
     if out.len() as u64 > max {
         return Err(Error::Download(format!("{url}: larger than {max} bytes")));
     }
@@ -59,19 +68,45 @@ pub fn fetch_bytes(url: &str, max: u64) -> Result<Vec<u8>> {
 /// then [`accept_manifest`]s it against `state_file`.
 pub fn fetch_manifest(manifest_url: &str, trusted: &[PublicKey], channel: &str, now: u64, state_file: &Path) -> Result<Manifest> {
     let manifest = fetch_bytes(manifest_url, MAX_MANIFEST)?;
-    let signature = fetch_bytes(&format!("{manifest_url}.sig"), MAX_MANIFEST)?;
+    let signature = fetch_bytes(&format!("{manifest_url}.sig"), crate::keys::MAX_SIGNATURE_FILE as u64)?;
     accept_manifest(&manifest, &signature, trusted, channel, now, state_file)
+}
+
+/// Creates `work_dir` if needed and checks that only this user can write
+/// it. Downloads and extracted trees live there between verification and
+/// install, so another user who can write it could swap them.
+fn private_work_dir(work_dir: &Path) -> Result<tempfile::TempDir> {
+    fs::create_dir_all(work_dir)?;
+    // tempdir_in creates a fresh 0700 directory owned by this user.
+    let work = tempfile::Builder::new().prefix(".neutron-update-").tempdir_in(work_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = fs::metadata(work_dir)?;
+        let mine = fs::metadata(work.path())?;
+        // Owned by this user (or root) and not writable by group or others,
+        // so nobody else can rename our directory away and put theirs there.
+        if (parent.uid() != mine.uid() && parent.uid() != 0) || parent.mode() & 0o022 != 0 {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{}: work directory must be owned by this user and not writable by others", work_dir.display()),
+            )));
+        }
+    }
+    Ok(work)
 }
 
 /// Downloads an archive into a temporary file in `work_dir`, streaming it
 /// through SHA-256, and returns it only if both size and hash match. The
 /// file is deleted when the returned value is dropped, and on every error.
+/// Read the result through its handle ([`NamedTempFile::as_file`]), not by
+/// path, so what is read is what was verified.
 pub fn download_verified(archive: &Archive, work_dir: &Path) -> Result<NamedTempFile> {
     fs::create_dir_all(work_dir)?;
     let mut file = tempfile::Builder::new().prefix(".neutron-download-").tempfile_in(work_dir)?;
     // Read at most one byte past the expected size, so an endless or
     // oversized response stops early.
-    let mut reader = open_url(&archive.url)?.take(archive.size.saturating_add(1));
+    let mut reader = open_url(&archive.url, ARCHIVE_TIMEOUT)?.take(archive.size.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
@@ -103,6 +138,11 @@ pub fn download_verified(archive: &Archive, work_dir: &Path) -> Result<NamedTemp
 /// normalized to 0644, or 0755 if any execute bit is set. On error `dest` is
 /// removed.
 pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
+    extract_file(&fs::File::open(archive)?, dest)
+}
+
+/// [`extract_tar_gz`] from an open file, read from its start.
+fn extract_file(archive: &fs::File, dest: &Path) -> Result<()> {
     fs::create_dir(dest)?;
     let result = extract_into(archive, dest);
     if result.is_err() {
@@ -111,8 +151,10 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     result
 }
 
-fn extract_into(archive: &Path, dest: &Path) -> Result<()> {
-    let gz = flate2::read::GzDecoder::new(BufReader::new(fs::File::open(archive)?));
+fn extract_into(archive: &fs::File, dest: &Path) -> Result<()> {
+    let mut archive = archive.try_clone()?;
+    archive.rewind()?;
+    let gz = flate2::read::GzDecoder::new(BufReader::new(archive));
     let mut tar = tar::Archive::new(gz);
     for entry in tar.entries()? {
         let mut entry = entry?;
@@ -242,11 +284,10 @@ pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, platform:
         .archives
         .get(platform)
         .ok_or_else(|| Error::NoArchive { release: release.label(), platform: platform.into() })?;
-    fs::create_dir_all(work_dir)?;
-    let work = tempfile::Builder::new().prefix(".neutron-update-").tempdir_in(work_dir)?;
+    let work = private_work_dir(work_dir)?;
     let file = download_verified(archive, work.path())?;
     let extracted = work.path().join("core");
-    extract_tar_gz(file.path(), &extracted)?;
+    extract_file(file.as_file(), &extracted)?;
     drop(file);
     let core = read_core(&extracted).ok_or_else(|| Error::ContentMismatch("no valid core.json at the archive root".into()))?;
     if core.info.engine != release.engine || core.info.version != release.version {
@@ -270,12 +311,12 @@ pub fn install_particle(release: &ParticleRelease, dest: &Path, work_dir: &Path)
     }
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    fs::create_dir_all(work_dir)?;
-    let file = download_verified(&release.archive, work_dir)?;
+    let work = private_work_dir(work_dir)?;
+    let file = download_verified(&release.archive, work.path())?;
     // Staging lives beside `dest` so the final rename stays on one filesystem.
     let staging = tempfile::Builder::new().prefix(".neutron-particle-").tempdir_in(parent)?;
     let new = staging.path().join("new");
-    extract_tar_gz(file.path(), &new)?;
+    extract_file(file.as_file(), &new)?;
     drop(file);
     let manifest: serde_json::Value = fs::read(new.join("particle.json"))
         .ok()
@@ -283,6 +324,9 @@ pub fn install_particle(release: &ParticleRelease, dest: &Path, work_dir: &Path)
         .ok_or_else(|| Error::ContentMismatch("no valid particle.json at the archive root".into()))?;
     if manifest.get("id").and_then(|v| v.as_str()) != Some(release.id.as_str()) {
         return Err(Error::ContentMismatch(format!("particle.json id is not {:?}", release.id)));
+    }
+    if manifest.get("version").and_then(|v| v.as_str()) != Some(release.version.as_str()) {
+        return Err(Error::ContentMismatch(format!("particle.json version is not {:?}", release.version)));
     }
     if fs::symlink_metadata(dest).is_ok() {
         fs::rename(dest, staging.path().join("old"))?;
@@ -358,6 +402,24 @@ mod tests {
             let a = Archive { url: url.into(), sha256: "0".repeat(64), size: 1 };
             assert!(matches!(download_verified(&a, tmp.path()), Err(Error::UnsupportedUrl(_))), "{url}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_work_dir_others_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir();
+        let shared = tmp.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let a = core_archive(&tmp, "chromium", "156.0.1.1");
+        let release = release("chromium", "156.0.1.1", a);
+        let store = Store::new(vec![tmp.join("cores")]);
+        let err = install_core(&store, &tmp.join("cores"), &release, current_platform(), &shared).unwrap_err();
+        assert!(matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied), "{err}");
+        assert!(store.list().is_empty());
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+        install_core(&store, &tmp.join("cores"), &release, current_platform(), &shared).unwrap();
     }
 
     #[test]
@@ -509,6 +571,9 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("app/index.html")).unwrap(), "1.1.0");
         let wrong = make("2.0.0", "com.evil.chat");
         assert!(matches!(install_particle(&wrong, &dest, &work), Err(Error::ContentMismatch(_))));
+        let mut relabeled = make("1.0.0", "com.example.chat");
+        relabeled.version = "9.9.9".into();
+        assert!(matches!(install_particle(&relabeled, &dest, &work), Err(Error::ContentMismatch(_))));
         assert_eq!(fs::read_to_string(dest.join("app/index.html")).unwrap(), "1.1.0");
         assert_eq!(leftovers(&tmp.join("apps")), vec!["com.example.chat".to_string()]);
         assert!(leftovers(&work).is_empty());
@@ -518,7 +583,7 @@ mod tests {
     fn fetches_and_accepts_a_manifest_from_a_url() {
         let tmp = tempdir();
         let key = crate::SecretKey::generate();
-        let m = manifest_json("stable", 3, u64::MAX, vec![]);
+        let m = manifest_json("stable", 3, 86_400, vec![]);
         fs::write(tmp.join("stable.json"), &m).unwrap();
         fs::write(tmp.join("stable.json.sig"), crate::sign_manifest(&m, &[&key])).unwrap();
         let url = file_url(&tmp.join("stable.json"));
