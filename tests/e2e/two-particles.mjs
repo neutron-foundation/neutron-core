@@ -90,8 +90,22 @@ try {
 	await evaluate(notes.port, `localStorage.setItem('notes', 'shopping list'); 1`)
 	report((await evaluate(hello.port, `String(localStorage.getItem('notes'))`)) === 'null', 'particles do not share storage on particle://app')
 
-	// Killing the launcher closes the host's stdin; the host must exit.
+	// No payload a page sends may end its particle.
 	const host = hostsA[0].pid
+	for (const [name, payload] of [
+		['a payload over the frame limit', `'A'.repeat(17 * 1024 * 1024)`],
+		['a payload nested 150 deep', `Array.from({ length: 150 }).reduce((v) => [v], 1)`],
+	]) {
+		const running = () => hello.child.exitCode === null && alive(host)
+		const before = running()
+		if (before) {
+			await evaluate(hello.port, `neutron.send('x', ${payload}); 1`)
+			await sleep(3000)
+		}
+		report(running(), `${name} from a page does not end the particle`, before ? '' : 'the particle was already gone')
+	}
+
+	// Killing the launcher closes the host's stdin; the host must exit.
 	hello.child.kill('SIGKILL')
 	let gone = false
 	for (let i = 0; i < 50 && !gone; i++) (await sleep(200), (gone = !alive(host)))
