@@ -22,8 +22,21 @@ Requests the launcher answers itself:
 | `clipboard.readText` | none | `text` |
 | `clipboard.writeText` | `text` | `{}` |
 | `notification.show` | `title`, optional `body` | `{}`; shown under the particle's name. Error `unsupported` when the OS has no notification service. |
+| `tray.set` | optional `icon` (PNG path relative to the particle directory, at most 1 MiB and 1024×1024), `tooltip`, `menu` (see below) | `{}`; creates the particle's tray icon, or replaces its icon, tooltip, and menu. Error `unsupported` where there is no tray (see below), `bad_params` for a bad icon or menu. |
+| `tray.remove` | none | `{}`; removes the tray icon if there is one. |
 
 Any other method gets `unknown_method`.
+
+A tray `menu` is an array of items, nested at most 4 deep and at most 256 items in all:
+
+| Item | Fields |
+| --- | --- |
+| Normal | `id`, `label`, optional `enabled` (true) |
+| Checkbox | `type: "checkbox"`, `id`, `label`, optional `enabled`, `checked` (false). Clicking it flips `checked`. |
+| Separator | `type: "separator"` |
+| Submenu | `label`, `submenu` (array of items), optional `enabled` |
+
+The tray belongs to the OS, not the engine, so the launcher owns it and it works with every core. On Linux it is a StatusNotifierItem on the session D-Bus, which KDE, most other desktops, and GNOME with the AppIndicator extension show; `tray.set` fails with `unsupported` when no StatusNotifierWatcher is running. macOS and Windows return `unsupported` for now. The icon disappears when the particle exits.
 
 ## Launcher to backend
 
@@ -34,6 +47,8 @@ Any other method gets `unknown_method`.
 | Event `ipc.message` | `windowId`, `channel`, `payload`, `origin` | From a page's `neutron.send`. |
 | Event `webview.loaded` | `windowId`, `url` | |
 | Event `window.closed` | `windowId` | The launcher does not quit by itself; the backend decides. |
+| Event `tray.clicked` | none | The tray icon was activated (usually a left click). |
+| Event `tray.menuClicked` | `id`, and `checked` (the new state) for checkboxes | A tray menu item was chosen. |
 
 When the backend exits, the launcher quits the host. When the host exits, the launcher ends the backend's stdin and waits up to 5 seconds before killing it.
 
@@ -42,7 +57,7 @@ When the backend exits, the launcher quits the host. When the host exits, the la
 `sdk/js` is the JavaScript client the Node runtime core preloads. It is plain ES modules with no dependencies.
 
 ```js
-import { app, windows, ipc, dialog, shell, clipboard, notification } from '@neutron/api'
+import { app, windows, ipc, dialog, shell, clipboard, notification, tray } from '@neutron/api'
 
 const info = await app.ready()            // resolves with app.ready's params
 const win = await windows.create({ url: 'particle://app/', title: 'Chat', width: 900, height: 640 })
@@ -61,6 +76,9 @@ await dialog.openFile(win, { title, multiple, directory })   // string[]
 await shell.openExternal('https://example.com')
 await clipboard.readText(); await clipboard.writeText('hi')
 await notification.show({ title: 'New message', body: 'From Ada' })
+await tray.set({ icon: 'icon.png', tooltip: 'Chat', menu: [{ id: 'open', label: 'Open' }, { type: 'separator' }, { id: 'quit', label: 'Quit' }] })
+tray.on('click', () => {}); tray.on('menu-click', ({ id, checked }) => {})   // on() returns an unsubscribe function
+await tray.remove()
 
 app.on('window-all-closed', () => {})     // default without listeners: app.quit()
 app.quit()

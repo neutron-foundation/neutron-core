@@ -92,6 +92,12 @@ function onEvent({ event, params }) {
 		case 'webview.loaded':
 			openWindows.get(params.windowId)?.emit('loaded', { url: params.url })
 			break
+		case 'tray.clicked':
+			guarded(() => trayEmitter.emit('click'))
+			break
+		case 'tray.menuClicked':
+			guarded(() => trayEmitter.emit('menu-click', params.checked === undefined ? { id: params.id } : { id: params.id, checked: params.checked }))
+			break
 		case 'window.closed': {
 			const win = openWindows.get(params.windowId)
 			openWindows.delete(params.windowId)
@@ -253,9 +259,30 @@ export const clipboard = {
 	writeText: (text) => request('clipboard.writeText', { text: String(text) }).then(() => {}),
 }
 
+const trayEmitter = new EventEmitter()
+
+// The particle's tray icon. set() creates it or replaces its icon, tooltip,
+// and menu; remove() takes it away. Events: 'click', and 'menu-click' with
+// { id } or { id, checked } for checkboxes. Rejects with code 'unsupported'
+// where the OS or platform has no tray Neutron can use.
+export const tray = {
+	set: ({ icon, tooltip, menu } = {}) => {
+		const params = {}
+		if (icon !== undefined) params.icon = String(icon)
+		if (tooltip !== undefined) params.tooltip = String(tooltip)
+		if (menu !== undefined) params.menu = menu
+		return request('tray.set', params).then(() => {})
+	},
+	remove: () => request('tray.remove').then(() => {}),
+	on: (event, listener) => {
+		trayEmitter.on(event, listener)
+		return () => trayEmitter.off(event, listener)
+	},
+}
+
 export const notification = {
 	show: ({ title, body = '' }) => request('notification.show', { title: String(title), body: String(body) }).then(() => {}),
 }
 
 export { NeutronError }
-export default { app, windows, ipc, dialog, shell, clipboard, notification, Window, NeutronError }
+export default { app, windows, ipc, dialog, shell, clipboard, notification, tray, Window, NeutronError }

@@ -4,6 +4,7 @@
 //! in `docs/backend-api.md`.
 
 pub mod particle;
+mod tray;
 
 use neutron_manager::{EngineRequirement, InstalledCore, Store};
 use neutron_protocol::{self as protocol, Message};
@@ -31,6 +32,7 @@ enum Input {
     HostClosed,
     Backend(Message),
     BackendClosed,
+    Tray(tray::TrayEvent),
 }
 
 static PROTOCOL_ERROR: AtomicBool = AtomicBool::new(false);
@@ -250,7 +252,7 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
     if let Some(runtime) = runtime {
         let spawned = std::fs::create_dir_all(data_dir_of(particle))
             .map_err(|e| e.to_string())
-            .and_then(|_| Peer::spawn(backend_command(particle, runtime), Pipes::Dedicated, tx, Input::Backend, || Input::BackendClosed));
+            .and_then(|_| Peer::spawn(backend_command(particle, runtime), Pipes::Dedicated, tx.clone(), Input::Backend, || Input::BackendClosed));
         match spawned {
             Ok(b) => backend = Some(b),
             Err(e) => {
@@ -261,7 +263,18 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
         }
     }
     let info = json!({ "id": particle.id, "name": particle.name, "version": particle.version, "dataDir": data_dir_of(particle) });
-    let mut relay = Relay { particle, info, host_ids: HashMap::new(), backend_ids: HashMap::new(), next_host_id: 1, next_backend_id: 1, windows: 0, started: false };
+    let mut relay = Relay {
+        particle,
+        info,
+        host_ids: HashMap::new(),
+        backend_ids: HashMap::new(),
+        next_host_id: 1,
+        next_backend_id: 1,
+        windows: 0,
+        started: false,
+        tray: None,
+        events: tx,
+    };
     let mut host_open = true;
     let mut backend_failed = None;
     let mut deadline: Option<Instant> = None;
@@ -330,6 +343,12 @@ pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&Installed
                 }
             }
             Input::Backend(m) => relay.on_backend(m, &mut host, backend.as_mut().expect("backend")),
+            Input::Tray(event) => {
+                if let Some(b) = backend.as_mut() {
+                    let (name, params) = event.to_message();
+                    b.send(&Message::Event { name, params });
+                }
+            }
         }
     }
     if let Some(mut b) = backend {
@@ -356,6 +375,10 @@ struct Relay<'a> {
     next_backend_id: i64,
     windows: usize,
     started: bool,
+    /// The particle's tray icon, from `tray.set` until `tray.remove`.
+    tray: Option<tray::Tray>,
+    /// The launcher's own queue, for events from the tray.
+    events: Sender<Input>,
 }
 
 impl Relay<'_> {
@@ -364,6 +387,21 @@ impl Relay<'_> {
         self.next_host_id += 1;
         self.host_ids.insert(id, None);
         id
+    }
+
+    fn set_tray(&mut self, params: &Value) -> Result<Value, Value> {
+        let spec = tray::parse_spec(&self.particle.dir, params)?;
+        match &self.tray {
+            Some(t) => t.update(spec)?,
+            None => {
+                let tx = self.events.clone();
+                let events = Box::new(move |e| {
+                    let _ = tx.send(Input::Tray(e));
+                });
+                self.tray = Some(tray::Tray::new(&self.particle.id, &self.particle.name, spec, events)?);
+            }
+        }
+        Ok(json!({}))
     }
 
     fn on_host(&mut self, m: Message, host: &mut Peer, backend: Option<&mut Peer>, core: &InstalledCore) -> Result<(), String> {
@@ -477,6 +515,11 @@ impl Relay<'_> {
                         clipboard(move |c| c.set_text(text)).map(|_| json!({}))
                     }
                     "notification.show" => notify(&self.particle.name, &params),
+                    "tray.set" => self.set_tray(&params),
+                    "tray.remove" => {
+                        self.tray = None;
+                        Ok(json!({}))
+                    }
                     _ => Err(protocol::error("unknown_method", method.clone())),
                 };
                 backend.send(&Message::Response { id, outcome });
