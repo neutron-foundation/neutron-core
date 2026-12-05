@@ -1,0 +1,8 @@
+{
+  "id": "dev.neutron.examples.counter",
+  "name": "Counter",
+  "version": "0.1.0",
+  "engine": { "chromium": "^156" },
+  "requires": ["ipc"],
+  "backend": { "runtime": "node@>=22", "entry": "main.js" }
+}

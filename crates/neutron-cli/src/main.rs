@@ -6,7 +6,7 @@
 //!   neutron cores remove <engine>-<version>
 //!   neutron resolve <particle dir>
 
-use neutron_launcher::{particle::Particle, resolve_core, run, Options};
+use neutron_launcher::{particle::Particle, resolve_core, resolve_runtime, run, Options};
 use neutron_manager::Store;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,6 +29,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         ["run", dir, rest @ ..] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
             let core = resolve_core(&particle, &store)?;
+            let runtime = resolve_runtime(&particle, &store)?;
             let mut options = Options::default();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
@@ -41,7 +42,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             if std::env::var_os("NEUTRON_NO_SANDBOX").is_some() {
                 options.host_args.push("--no-sandbox".into());
             }
-            run(&particle, &core, &options)
+            run(&particle, &core, runtime.as_ref(), &options)
         }
         ["resolve", dir] => {
             let particle = Particle::load(&PathBuf::from(dir))?;

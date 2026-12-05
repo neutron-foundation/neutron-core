@@ -1,0 +1,8 @@
+{
+  "name": "@neutron/api",
+  "version": "0.1.0",
+  "description": "Backend API for Neutron particles",
+  "type": "module",
+  "exports": { ".": "./index.mjs", "./register": "./register.mjs" },
+  "license": "MIT"
+}

@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Counter</title>
+<style>body { font: 15px system-ui; margin: 40px; } output { font-size: 48px; display: block; margin: 16px 0; }</style>
+<h1>Counter</h1>
+<output id="count">…</output>
+<button id="add">Add one</button>
+<script>
+  const out = document.getElementById('count')
+  neutron.on('count.changed', (n) => (out.textContent = n))
+  neutron.invoke('count.get').then((n) => (out.textContent = n))
+  document.getElementById('add').onclick = () => neutron.invoke('count.add', 1)
+</script>
