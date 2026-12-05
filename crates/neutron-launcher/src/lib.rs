@@ -1,17 +1,21 @@
-//! Starts a particle: resolves its core, starts the core host with the
-//! particle's own profile, and acts as the host's controller (see
-//! `docs/protocol.md`).
+//! Starts a particle: resolves its core (and backend runtime), starts the
+//! core host with the particle's own profile, and acts as the host's
+//! controller. With a backend, relays between backend and host as described
+//! in `docs/backend-api.md`.
 
 pub mod particle;
 
-use neutron_manager::{InstalledCore, Store};
+use neutron_manager::{EngineRequirement, InstalledCore, Store};
 use neutron_protocol::{self as protocol, Message};
 use particle::Particle;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::BufWriter;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Default, Clone)]
 pub struct Options {
@@ -21,38 +25,82 @@ pub struct Options {
     pub host_args: Vec<String>,
 }
 
-/// What the launcher reads from its channels.
 enum Input {
     Host(Message),
     HostClosed,
+    Backend(Message),
+    BackendClosed,
 }
 
-pub struct Running {
+/// Requests the launcher forwards from the backend to the host.
+const FORWARDED: &[&str] = &[
+    "window.create",
+    "window.close",
+    "window.setTitle",
+    "window.focus",
+    "webview.navigate",
+    "webview.executeScript",
+    "ipc.send",
+    "dialog.openFile",
+];
+
+/// One side of a framed channel: a child process's stdin plus a reader
+/// thread feeding its stdout into the launcher's queue.
+struct Peer {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
-    inputs: mpsc::Receiver<Input>,
-    next_id: i64,
 }
 
-impl Running {
+impl Peer {
+    fn spawn(mut cmd: Command, tx: Sender<Input>, wrap: fn(Message) -> Input, closed: fn() -> Input) -> Result<Peer, String> {
+        let program = format!("{:?}", cmd.get_program());
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("cannot start {program}: {e}"))?;
+        let stdin = child.stdin.take().map(BufWriter::new);
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        thread::spawn(move || {
+            while let Ok(Some(map)) = protocol::read(&mut stdout) {
+                if let Some(m) = Message::parse(map) {
+                    if tx.send(wrap(m)).is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(closed());
+        });
+        Ok(Peer { child, stdin })
+    }
     fn send(&mut self, message: &Message) {
         if let Some(stdin) = self.stdin.as_mut() {
-            // A write error means the host is gone; HostClosed follows.
+            // A write error means the peer is gone; its Closed input follows.
             let _ = protocol::write(stdin, &message.to_value());
         }
     }
-    fn request(&mut self, method: &str, params: Value) -> i64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send(&Message::Request { id, method: method.into(), params });
-        id
+    fn close_stdin(&mut self) {
+        self.stdin = None;
     }
 }
 
 /// Resolves the particle's core, or explains why none fits.
 pub fn resolve_core(particle: &Particle, store: &Store) -> Result<InstalledCore, String> {
-    store.resolve(&particle.engines).ok_or_else(|| {
-        let wanted: Vec<String> = particle.engines.iter().map(|e| format!("{} {}", e.engine, e.range)).collect();
+    resolve_any(&particle.engines, store)
+}
+
+/// Resolves the backend runtime core, such as `node@^24`.
+pub fn resolve_runtime(particle: &Particle, store: &Store) -> Result<Option<InstalledCore>, String> {
+    let Some(backend) = &particle.backend else { return Ok(None) };
+    let (engine, range) = backend.runtime.split_once('@').unwrap_or((&backend.runtime, "*"));
+    let range = semver::VersionReq::parse(range).map_err(|e| format!("backend.runtime {:?}: {e}", backend.runtime))?;
+    resolve_any(&[EngineRequirement { engine: engine.to_owned(), range }], store).map(Some)
+}
+
+fn resolve_any(reqs: &[EngineRequirement], store: &Store) -> Result<InstalledCore, String> {
+    store.resolve(reqs).ok_or_else(|| {
+        let wanted: Vec<String> = reqs.iter().map(|e| format!("{} {}", e.engine, e.range)).collect();
         let have: Vec<String> = store.list().iter().map(|c| format!("{} {}", c.info.engine, c.info.version)).collect();
         format!(
             "no installed core satisfies {} (installed: {}); install one with `neutron cores install`",
@@ -62,8 +110,7 @@ pub fn resolve_core(particle: &Particle, store: &Store) -> Result<InstalledCore,
     })
 }
 
-/// Starts the core host for a particle.
-pub fn start(particle: &Particle, core: &InstalledCore, options: &Options) -> Result<Running, String> {
+fn host_command(particle: &Particle, core: &InstalledCore, options: &Options) -> Result<Command, String> {
     let profile = particle.profile_dir();
     std::fs::create_dir_all(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
     let mut cmd = Command::new(core.host_path());
@@ -76,80 +123,256 @@ pub fn start(particle: &Particle, core: &InstalledCore, options: &Options) -> Re
     if let Some(port) = options.debug_port {
         cmd.arg(format!("--neutron-debug-port={port}"));
     }
-    cmd.args(&options.host_args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", core.host_path().display()))?;
-    let stdin = child.stdin.take().map(BufWriter::new);
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let (tx, inputs) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(Some(map)) = protocol::read(&mut stdout) {
-            if let Some(m) = Message::parse(map) {
-                if tx.send(Input::Host(m)).is_err() {
-                    return;
-                }
-            }
-        }
-        let _ = tx.send(Input::HostClosed);
-    });
-    Ok(Running { child, stdin, inputs, next_id: 1 })
+    cmd.args(&options.host_args);
+    Ok(cmd)
 }
 
-/// Runs a particle until its last window closes. Returns the process exit
-/// code.
-pub fn run(particle: &Particle, core: &InstalledCore, options: &Options) -> Result<i32, String> {
-    let mut r = start(particle, core, options)?;
-    let mut windows = 0usize;
-    let mut started = false;
+fn backend_command(particle: &Particle, runtime: &InstalledCore) -> Command {
+    let backend = particle.backend.as_ref().expect("backend");
+    let mut cmd = Command::new(runtime.host_path());
+    // The Node runtime core ships the SDK, which maps '@neutron/api' and
+    // 'electron' for the backend.
+    let register = runtime.dir.join("sdk").join("js").join("register.mjs");
+    if runtime.info.engine == "node" && register.exists() {
+        cmd.arg("--import").arg(url_of(&register));
+    }
+    cmd.arg(&backend.entry).current_dir(&particle.dir);
+    cmd
+}
+
+fn url_of(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
+pub fn data_dir_of(particle: &Particle) -> PathBuf {
+    particle::data_dir().join("particles").join(&particle.id).join("data")
+}
+
+/// Runs a particle until it quits. Returns the process exit code.
+pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
+    let (tx, inputs) = mpsc::channel();
+    let mut host = Peer::spawn(host_command(particle, core, options)?, tx.clone(), Input::Host, || Input::HostClosed)?;
+    let mut backend = None;
+    if let Some(runtime) = runtime {
+        std::fs::create_dir_all(data_dir_of(particle)).map_err(|e| e.to_string())?;
+        backend = Some(Peer::spawn(backend_command(particle, runtime), tx, Input::Backend, || Input::BackendClosed)?);
+    }
+    let mut relay = Relay { particle, info: json!({}), host_ids: HashMap::new(), backend_ids: HashMap::new(), next_host_id: 1, next_backend_id: 1, windows: 0, started: false };
+    let mut host_open = true;
+    let mut deadline: Option<Instant> = None;
+
     loop {
-        let input = r.inputs.recv().unwrap_or(Input::HostClosed);
-        match input {
-            Input::HostClosed => break,
-            Input::Host(Message::Event { name, params }) => match name.as_str() {
-                "core.hello" if !started => {
-                    started = true;
-                    if params["protocol"].as_u64() != Some(protocol::VERSION) {
-                        r.stdin = None;
-                        return Err(format!("core speaks protocol {}, launcher speaks {}", params["protocol"], protocol::VERSION));
-                    }
-                    let caps: Vec<&str> = params["capabilities"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    let missing: Vec<&String> = particle.requires.iter().filter(|c| !caps.contains(&c.as_str())).collect();
-                    if !missing.is_empty() {
-                        r.stdin = None;
-                        let _ = r.child.wait();
-                        return Err(format!("core {} lacks required capabilities: {missing:?}", core.info.engine));
-                    }
-                    let w = &particle.window;
-                    r.request(
-                        "window.create",
-                        json!({
-                            "url": w.url.clone().unwrap_or_else(|| "particle://app/".into()),
-                            "title": w.title.clone().unwrap_or_else(|| particle.name.clone()),
-                            "width": w.width.unwrap_or(1024),
-                            "height": w.height.unwrap_or(720),
-                        }),
-                    );
-                    windows += 1;
-                }
-                "window.closed" => {
-                    windows = windows.saturating_sub(1);
-                    if windows == 0 {
-                        r.request("app.quit", json!({}));
-                    }
-                }
-                _ => {}
+        let input = match deadline {
+            Some(d) => match inputs.recv_timeout(d.saturating_duration_since(Instant::now())) {
+                Ok(i) => i,
+                Err(_) => break,
             },
-            Input::Host(Message::Request { id, method, params }) => {
-                // Without a backend nothing handles page requests.
-                let channel = params["channel"].as_str().unwrap_or_default().to_owned();
-                r.send(&Message::Response {
-                    id,
-                    outcome: Err(protocol::error("no_handler", format!("{method}: no handler for channel {channel:?}"))),
-                });
+            None => inputs.recv().unwrap_or(Input::HostClosed),
+        };
+        match input {
+            Input::HostClosed => {
+                host_open = false;
+                match backend.as_mut() {
+                    Some(b) if deadline.is_none() => {
+                        b.close_stdin();
+                        deadline = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
             }
-            Input::Host(Message::Response { .. }) => {}
+            Input::BackendClosed => {
+                if host_open {
+                    let id = relay.own_host_id();
+                    host.send(&Message::Request { id, method: "app.quit".into(), params: json!({}) });
+                    host.close_stdin();
+                }
+                if !host_open {
+                    break;
+                }
+                backend = None;
+            }
+            Input::Host(m) => relay.on_host(m, &mut host, backend.as_mut(), core)?,
+            Input::Backend(m) => relay.on_backend(m, &mut host, backend.as_mut().expect("backend")),
         }
     }
-    r.stdin = None;
-    let status = r.child.wait().map_err(|e| e.to_string())?;
+    if let Some(mut b) = backend {
+        let _ = b.child.kill();
+        let _ = b.child.wait();
+    }
+    host.close_stdin();
+    let status = host.child.wait().map_err(|e| e.to_string())?;
     Ok(status.code().unwrap_or(1))
+}
+
+struct Relay<'a> {
+    particle: &'a Particle,
+    info: Value,
+    /// Host-side request ID -> the backend's ID, for forwarded requests.
+    /// `None` marks the launcher's own requests.
+    host_ids: HashMap<i64, Option<i64>>,
+    /// Backend-side request ID -> the host's ID, for ipc.invoke.
+    backend_ids: HashMap<i64, i64>,
+    next_host_id: i64,
+    next_backend_id: i64,
+    windows: usize,
+    started: bool,
+}
+
+impl Relay<'_> {
+    fn own_host_id(&mut self) -> i64 {
+        let id = self.next_host_id;
+        self.next_host_id += 1;
+        self.host_ids.insert(id, None);
+        id
+    }
+
+    fn on_host(&mut self, m: Message, host: &mut Peer, backend: Option<&mut Peer>, core: &InstalledCore) -> Result<(), String> {
+        match m {
+            Message::Event { name, params } if name == "core.hello" && !self.started => {
+                self.started = true;
+                if params["protocol"].as_u64() != Some(protocol::VERSION) {
+                    host.close_stdin();
+                    return Err(format!("core speaks protocol {}, launcher speaks {}", params["protocol"], protocol::VERSION));
+                }
+                let caps: Vec<&str> = params["capabilities"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let missing: Vec<&String> = self.particle.requires.iter().filter(|c| !caps.contains(&c.as_str())).collect();
+                if !missing.is_empty() {
+                    host.close_stdin();
+                    return Err(format!("core {} lacks required capabilities: {missing:?}", core.info.engine));
+                }
+                let p = self.particle;
+                self.info = json!({
+                    "id": p.id, "name": p.name, "version": p.version,
+                    "dataDir": data_dir_of(p),
+                    "engine": params["engine"], "engineVersion": params["engineVersion"], "capabilities": params["capabilities"],
+                });
+                match backend {
+                    Some(b) => b.send(&Message::Event { name: "app.ready".into(), params: self.info.clone() }),
+                    None => {
+                        let w = &p.window;
+                        let id = self.own_host_id();
+                        host.send(&Message::Request {
+                            id,
+                            method: "window.create".into(),
+                            params: json!({
+                                "url": w.url.clone().unwrap_or_else(|| "particle://app/".into()),
+                                "title": w.title.clone().unwrap_or_else(|| p.name.clone()),
+                                "width": w.width.unwrap_or(1024),
+                                "height": w.height.unwrap_or(720),
+                            }),
+                        });
+                        self.windows += 1;
+                    }
+                }
+            }
+            Message::Event { name, params } => match backend {
+                Some(b) => {
+                    if matches!(name.as_str(), "ipc.message" | "webview.loaded" | "window.closed") {
+                        b.send(&Message::Event { name, params });
+                    }
+                }
+                None if name == "window.closed" => {
+                    self.windows = self.windows.saturating_sub(1);
+                    if self.windows == 0 {
+                        let id = self.own_host_id();
+                        host.send(&Message::Request { id, method: "app.quit".into(), params: json!({}) });
+                    }
+                }
+                None => {}
+            },
+            Message::Request { id, method, params } => match backend {
+                Some(b) if method == "ipc.invoke" => {
+                    let bid = self.next_backend_id;
+                    self.next_backend_id += 1;
+                    self.backend_ids.insert(bid, id);
+                    b.send(&Message::Request { id: bid, method, params });
+                }
+                _ => {
+                    let channel = params["channel"].as_str().unwrap_or_default().to_owned();
+                    host.send(&Message::Response { id, outcome: Err(protocol::error("no_handler", format!("{method}: no handler for channel {channel:?}"))) });
+                }
+            },
+            Message::Response { id, outcome } => {
+                if let Some(Some(bid)) = self.host_ids.remove(&id) {
+                    if let Some(b) = backend {
+                        b.send(&Message::Response { id: bid, outcome });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_backend(&mut self, m: Message, host: &mut Peer, backend: &mut Peer) {
+        match m {
+            Message::Request { id, method, params } => {
+                if FORWARDED.contains(&method.as_str()) {
+                    if !self.started {
+                        backend.send(&Message::Response { id, outcome: Err(protocol::error("denied", "wait for app.ready")) });
+                        return;
+                    }
+                    let hid = self.next_host_id;
+                    self.next_host_id += 1;
+                    self.host_ids.insert(hid, Some(id));
+                    host.send(&Message::Request { id: hid, method, params });
+                    return;
+                }
+                let outcome = match method.as_str() {
+                    "app.info" => Ok(self.info.clone()),
+                    "app.quit" => {
+                        let qid = self.own_host_id();
+                        host.send(&Message::Request { id: qid, method: "app.quit".into(), params: json!({}) });
+                        Ok(json!({}))
+                    }
+                    "shell.openExternal" => open_external(params["url"].as_str().unwrap_or_default()),
+                    "clipboard.readText" => clipboard(|c| c.get_text()).map(|text| json!({ "text": text })),
+                    "clipboard.writeText" => {
+                        let text = params["text"].as_str().unwrap_or_default().to_owned();
+                        clipboard(move |c| c.set_text(text)).map(|_| json!({}))
+                    }
+                    _ => Err(protocol::error("unknown_method", method.clone())),
+                };
+                backend.send(&Message::Response { id, outcome });
+            }
+            Message::Response { id, outcome } => {
+                if let Some(hid) = self.backend_ids.remove(&id) {
+                    host.send(&Message::Response { id: hid, outcome });
+                }
+            }
+            // The backend sends no events in version 1.
+            Message::Event { .. } => {}
+        }
+    }
+}
+
+fn open_external(url: &str) -> Result<Value, Value> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return Err(protocol::error("denied", "only http, https, and mailto URLs open externally"));
+    }
+    // Pass the URL as one argument; no shell is involved.
+    let mut cmd = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        Command::new("xdg-open")
+    };
+    cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            thread::spawn(move || child.wait());
+            Ok(json!({}))
+        }
+        Err(e) => Err(protocol::error("internal", e.to_string())),
+    }
+}
+
+fn clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Result<T, Value> {
+    let mut c = arboard::Clipboard::new().map_err(|e| protocol::error("unsupported", e.to_string()))?;
+    f(&mut c).map_err(|e| protocol::error("internal", e.to_string()))
 }
