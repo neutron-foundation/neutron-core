@@ -636,9 +636,10 @@ std::vector<AppItem*> g_app_commands;  // command - MENU_ID_USER_FIRST -> item
 // here; |out_has_key| is false for them.
 bool ParseAccelerator(std::string text, Accel& out, bool& out_has_key) {
   std::vector<std::string> parts;
-  bool plus_key = text.size() >= 2 && text.compare(text.size() - 2, 2, "++") == 0;
+  // "Ctrl++" and a bare "+" end in the + key.
+  bool plus_key = text == "+" || (text.size() >= 2 && text.compare(text.size() - 2, 2, "++") == 0);
   if (plus_key)
-    text.resize(text.size() - 2);
+    text.resize(text.size() - (text == "+" ? 1 : 2));
   size_t start = 0;
   if (!text.empty()) {
     for (;;) {

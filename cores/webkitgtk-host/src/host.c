@@ -425,9 +425,11 @@ static void app_item_free(gpointer data) {
 // FALSE when malformed. Cmd and Super bind no key here (*has_key FALSE).
 static gboolean parse_accelerator(const char *text, AppItem *item, gboolean *has_key) {
   char *copy = g_strdup(text);
-  gboolean plus_key = g_str_has_suffix(copy, "++");
+  // "Ctrl++" and a bare "+" end in the + key.
+  gboolean bare_plus = !strcmp(copy, "+");
+  gboolean plus_key = bare_plus || g_str_has_suffix(copy, "++");
   if (plus_key)
-    copy[strlen(copy) - 2] = 0;
+    copy[strlen(copy) - (bare_plus ? 1 : 2)] = 0;
   char **parts = *copy ? g_strsplit(copy, "+", -1) : g_new0(char *, 1);
   guint n = g_strv_length(parts);
   gboolean ok = FALSE;
