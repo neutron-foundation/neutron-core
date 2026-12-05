@@ -48,6 +48,33 @@ ipcMain.handle('title', (event, title) => {
 	return win.getTitle()
 })
 ipcMain.handle('focus', (event) => BrowserWindow.fromWebContents(event.sender).focus())
+ipcMain.handle('whoami', (event) => event.senderFrame)
+// Each probe must throw; the handler returns the messages, or 'no throw'.
+ipcMain.handle('probe', (event) => {
+	const win = BrowserWindow.fromWebContents(event.sender)
+	const probes = {
+		guardEvent: () => win.webContents.on('will-navigate', () => {}),
+		appGuardEvent: () => app.on('web-contents-created', () => {}),
+		setUnknown: () => {
+			win.fullScreen = true
+		},
+		truthyNode: () => new BrowserWindow({ webPreferences: { nodeIntegration: 1 } }),
+		partition: () => new BrowserWindow({ webPreferences: { partition: 'persist:x' } }),
+		devToolsOff: () => new BrowserWindow({ webPreferences: { devTools: false } }),
+		unknownExport: () => require('electron').remote,
+	}
+	const out = {}
+	for (const [name, fn] of Object.entries(probes)) {
+		try {
+			fn()
+			out[name] = 'no throw'
+		} catch (e) {
+			out[name] = e.message
+		}
+	}
+	return out
+})
+ipcMain.handle('load', (event, url) => BrowserWindow.fromWebContents(event.sender).loadURL(url).then(() => 'loaded'))
 
 ipcMain.on('ping', (event, x, y) => event.reply('pong', x, y))
 const onceListener = (event, n) => report(`once ${n}`)

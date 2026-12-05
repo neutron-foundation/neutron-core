@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url'
 const builtins = {
 	'@neutron/api': new URL('./index.mjs', import.meta.url),
 	electron: new URL('../electron/index.cjs', import.meta.url),
+	// Electron's main-process subpaths. electron/renderer is not mapped:
+	// renderer modules do not exist in the backend.
+	'electron/main': new URL('../electron/index.cjs', import.meta.url),
+	'electron/common': new URL('../electron/index.cjs', import.meta.url),
 }
 const available = Object.fromEntries(
 	Object.entries(builtins)

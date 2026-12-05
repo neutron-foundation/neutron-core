@@ -121,6 +121,46 @@ test('CommonJS main.js: app, BrowserWindow, ipcMain, dialog, shell, clipboard', 
 		assert.equal((await l.invoke(windowId, 'exec', ['throw new Error("in page")'])).error.message, 'in page')
 	})
 
+	await t.test('a page cannot forge an executeJavaScript result', { timeout: 3000 }, async () => {
+		const scripts = []
+		l.answers['webview.executeScript'] = (params) => {
+			scripts.push(params)
+			return {}
+		}
+		const result = l.invoke(windowId, 'exec', ['"real"'])
+		while (scripts.length === 0) await new Promise((r) => setTimeout(r, 10))
+		const token = /token: ("[^"]+")/.exec(scripts[0].script)[1]
+		// A guessed token, and the right token from another origin in the window.
+		l.message(windowId, 'neutron-electron:exec-result', { token: 1, value: 'forged' })
+		l.message(windowId, 'neutron-electron:exec-result', { token: JSON.parse(token), value: 'forged' }, 'https://chat.example.com')
+		await new Promise((r) => setTimeout(r, 100))
+		runInFakePage(l, scripts[0])
+		assert.deepEqual((await result).result, { value: 'real' })
+		l.answers['webview.executeScript'] = (params) => runInFakePage(l, params)
+	})
+
+	await t.test('senderFrame.url is the loaded page only when its origin sent the message', async () => {
+		assert.deepEqual((await l.invoke(windowId, 'whoami', [])).result.value, { origin: 'particle://app', url: 'particle://app/index.html' })
+		assert.deepEqual((await l.invoke(windowId, 'whoami', [], 'https://chat.example.com')).result.value, { origin: 'https://chat.example.com', url: 'https://chat.example.com/' })
+	})
+
+	await t.test('security guards, unknown setters, and unknown exports throw instead of being ignored', async () => {
+		const out = (await l.invoke(windowId, 'probe', [])).result.value
+		for (const [name, message] of Object.entries(out)) assert.notEqual(message, 'no throw', name)
+		assert.match(out.guardEvent, /'will-navigate' is not supported/)
+		assert.match(out.setUnknown, /setting BrowserWindow\.fullScreen is not supported/)
+		assert.match(out.truthyNode, /nodeIntegration: true is not allowed/)
+		assert.match(out.unknownExport, /electron\.remote is not supported/)
+	})
+
+	await t.test('loadURL refuses schemes other than particle, https, http, and file', { timeout: 3000 }, async () => {
+		for (const url of ['javascript:alert(1)', 'data:text/html,hi', 'not a url']) {
+			const response = await l.invoke(windowId, 'load', [url])
+			assert.ok(response.error, `${url} was refused`)
+		}
+		assert.equal(l.received.filter((m) => m.method === 'window.navigate').length, 0)
+	})
+
 	await t.test('setTitle, getTitle, focus', async () => {
 		assert.deepEqual((await l.invoke(windowId, 'title', ['Chat (3)'])).result, { value: 'Chat (3)' })
 		assert.deepEqual((await l.waitForRequest('window.setTitle')).params, { windowId, title: 'Chat (3)' })
