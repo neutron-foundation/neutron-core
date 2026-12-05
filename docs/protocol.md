@@ -31,6 +31,7 @@ The controller passes per-particle settings on the command line, because some mu
 | --- | --- |
 | `--neutron-particle=<id>` | Particle ID, such as `com.example.chat`. Used for the window class (Linux), AppUserModelID (Windows), and profile. |
 | `--neutron-profile=<dir>` | The particle's own user-data directory. Required. |
+| `--neutron-name=<name>` | The particle's display name, such as `Chat`. Optional. The macOS host names its process after it, which titles the application menu, and uses it in role labels. |
 | `--neutron-content=<dir>` | Directory served as `particle://app/`. Optional. |
 | `--neutron-allow-origin=<origin>` | Extra origin that gets the page bridge, such as `https://app.example.com`. Repeatable. `particle://app` always gets it. |
 | `--neutron-debug-port=<port>` | Remote debugging port, for tests and dev mode. Optional. |
@@ -115,7 +116,7 @@ A role item is carried out by the host and never reported. Each has a default la
 | `minimize`, `zoom`, `close`, `front` | The focused window; `front` brings all windows forward | ⌘M, none, ⌘W, none |
 | `togglefullscreen` | The focused window's full screen | ⌃⌘F |
 
-Without `label`, `about`, `hide`, and `quit` show the bare words ("About", "Hide", "Quit"); a controller that knows the app's name passes labels such as "Quit Chat". A checkbox's state flips before `menu.clicked` reports it. To change labels, states, or enabled items, set the whole menu again.
+Without `label`, `about`, `hide`, and `quit` show the display name from `--neutron-name` ("Quit Chat"), or the bare words without it. A checkbox's state flips before `menu.clicked` reports it. To change labels, states, or enabled items, set the whole menu again.
 
 ## `particle://app`
 

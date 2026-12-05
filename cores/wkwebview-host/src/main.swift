@@ -17,6 +17,7 @@ let particleOrigin = "particle://app"
 struct Settings {
   var particle = ""
   var profile = ""
+  var name = ""  // display name, for the application menu
   var content: String?  // canonical path
   var allowedOrigins = [particleOrigin]
   var testHooks = false
@@ -32,6 +33,8 @@ struct Settings {
         s.particle = v
       } else if let v = value(arg, "neutron-profile") {
         s.profile = v
+      } else if let v = value(arg, "neutron-name") {
+        s.name = v
       } else if let v = value(arg, "neutron-content") {
         s.content = realPath(v)
       } else if let v = value(arg, "neutron-allow-origin") {
@@ -673,7 +676,7 @@ final class AppMenu: NSObject, NSMenuItemValidation {
     let main = NSMenu()
     if items.isEmpty {
       // macOS always has an application menu; keep Quit in it.
-      let app = NSMenuItem()
+      let app = NSMenuItem(title: host.settings.name, action: nil, keyEquivalent: "")
       app.submenu = NSMenu()
       let quit = try roleItem("quit", [:])
       app.submenu?.addItem(quit)
@@ -683,12 +686,14 @@ final class AppMenu: NSObject, NSMenuItemValidation {
     NSApp.mainMenu = main
   }
 
-  func roleItem(_ name: String, _ item: [String: Any]) throws -> NSMenuItem {
-    guard let role = roles[name] else { throw MenuError(message: "unknown menu role \"\(name)\"") }
+  func roleItem(_ roleName: String, _ item: [String: Any]) throws -> NSMenuItem {
+    guard let role = roles[roleName] else { throw MenuError(message: "unknown menu role \"\(roleName)\"") }
     // Role items go up the responder chain (target nil), so AppKit enables
     // them by what the focused page or window can do. An item without an
     // action is disabled.
-    let entry = NSMenuItem(title: item["label"] as? String ?? role.label, action: role.action, keyEquivalent: "")
+    let name = host.settings.name
+    let named = ["about", "hide", "quit"].contains(roleName) && !name.isEmpty ? "\(role.label) \(name)" : role.label
+    let entry = NSMenuItem(title: item["label"] as? String ?? named, action: role.action, keyEquivalent: "")
     setKey(entry, role.key, role.modifiers)
     try applyAccelerator(item["accelerator"], to: entry)
     if !boolValue(item["enabled"], true) { entry.action = nil }
@@ -840,6 +845,9 @@ MainActor.assumeIsolated {
   let channel = Channel()
   try? FileManager.default.createDirectory(atPath: settings.profile, withIntermediateDirectories: true)
 
+  // The menu bar titles the application menu with the process name, so set
+  // it before AppKit registers the app.
+  if !settings.name.isEmpty { ProcessInfo.processInfo.processName = settings.name }
   let app = NSApplication.shared
   app.setActivationPolicy(.regular)
   let host = Host(settings: settings, channel: channel)
