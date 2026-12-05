@@ -141,6 +141,18 @@ pub struct Store {
     pub roots: Vec<PathBuf>,
 }
 
+/// A JSON array of core directory names (`<engine>-<version>`) in a store
+/// root whose releases were revoked as insecure. neutron-update writes it
+/// from the last verified manifest; [`Store::resolve`] never returns a core
+/// it lists, so particles stop running on a revoked core even offline.
+pub const REVOKED_FILE: &str = "revoked.json";
+
+/// The core directory names listed in `root`'s [`REVOKED_FILE`]. A missing
+/// or unreadable file lists nothing.
+pub fn revoked(root: &Path) -> Vec<String> {
+    fs::read(root.join(REVOKED_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
 impl Store {
     pub fn new(roots: Vec<PathBuf>) -> Store {
         Store { roots }
@@ -169,18 +181,24 @@ impl Store {
         cores
     }
 
+    /// Whether the core's root lists it in [`REVOKED_FILE`].
+    pub fn is_revoked(core: &InstalledCore) -> bool {
+        core.dir.parent().is_some_and(|root| revoked(root).contains(&InstalledCore::dir_name(&core.info)))
+    }
+
     /// The core for the first requirement that any installed core satisfies,
-    /// choosing the newest matching version.
+    /// choosing the newest matching version. Revoked cores are skipped.
     ///
     /// Roots are searched in order and the first root with a match wins, so
     /// a core the user can write never overrides one in an admin-only root.
     pub fn resolve(&self, requirements: &[EngineRequirement]) -> Option<InstalledCore> {
         requirements.iter().find_map(|req| {
             self.roots.iter().find_map(|root| {
+                let revoked = revoked(root);
                 Store::new(vec![root.clone()])
                     .list()
                     .into_iter()
-                    .filter(|c| req.matches(&c.info))
+                    .filter(|c| req.matches(&c.info) && !revoked.contains(&InstalledCore::dir_name(&c.info)))
                     .max_by_key(|c| EngineVersion::parse(&c.info.version))
             })
         })
@@ -411,6 +429,11 @@ mod tests {
         assert_eq!(pick(json!({ "chromium": "^200" })), None);
         assert!(parse_requirements(json!({}).as_object().unwrap()).is_err());
         assert!(parse_requirements(json!({ "chromium": 156 }).as_object().unwrap()).is_err());
+
+        // A revoked core is never chosen; the next best one in the root is.
+        fs::write(root.join(REVOKED_FILE), json!(["chromium-156.0.8078.129"]).to_string()).unwrap();
+        assert_eq!(pick(json!({ "chromium": "^156" })), Some("chromium-156.0.8078.99".into()));
+        assert!(Store::is_revoked(&store.list().into_iter().find(|c| c.info.version == "156.0.8078.129").unwrap()));
     }
 
     #[test]

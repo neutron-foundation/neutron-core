@@ -9,9 +9,31 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The manifest format this crate reads.
 pub const FORMAT: u32 = 1;
+
+/// Longest a manifest may be valid, `expires - issued` (30 days). A signed
+/// manifest can be replayed until it expires, so this bounds how long a
+/// stale one can hide a revocation.
+pub const MAX_VALIDITY: u64 = 30 * 24 * 60 * 60;
+
+/// How far `issued` may be ahead of the local clock (1 hour).
+pub const MAX_CLOCK_SKEW: u64 = 60 * 60;
+
+static ALLOW_FILE_URLS: AtomicBool = AtomicBool::new(false);
+
+/// Accept `file://` archive and manifest URLs, for tests and local mirrors.
+/// Off by default: a signed manifest could otherwise make the updater open
+/// any local path, such as a FIFO or, on Windows, a UNC share.
+pub fn allow_file_urls(allow: bool) {
+    ALLOW_FILE_URLS.store(allow, Ordering::Relaxed);
+}
+
+pub(crate) fn file_urls_allowed() -> bool {
+    ALLOW_FILE_URLS.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,8 +44,9 @@ pub struct Manifest {
     pub channel: String,
     /// Increases with every published manifest.
     pub serial: u64,
-    /// Unix seconds when the manifest was signed (informational).
-    #[serde(default)]
+    /// Unix seconds when the manifest was signed. Refused when more than
+    /// [`MAX_CLOCK_SKEW`] ahead of the clock or more than [`MAX_VALIDITY`]
+    /// before `expires`.
     pub issued: u64,
     /// Unix seconds after which the manifest is refused.
     pub expires: u64,
@@ -33,8 +56,10 @@ pub struct Manifest {
     pub particles: Vec<ParticleRelease>,
 }
 
+// Unknown fields are refused: a misspelled `insecure` or `rollout` would
+// otherwise default to secure and fully rolled out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CoreRelease {
     pub engine: String,
     pub version: String,
@@ -93,6 +118,11 @@ pub struct LastSeen {
     pub serial: u64,
     /// SHA-256 of the accepted manifest bytes.
     pub sha256: String,
+    /// The accepted manifest's `issued`. Verification never treats the
+    /// clock as earlier than this, so setting the clock back does not make
+    /// expired manifests valid again.
+    #[serde(default)]
+    pub issued: u64,
 }
 
 /// Verifies a manifest against its detached signature file and returns it.
@@ -100,8 +130,9 @@ pub struct LastSeen {
 /// Rejects, in this order: a signature file with no signature by a trusted
 /// key ([`Error::UnknownKey`]), a trusted signature that does not verify
 /// ([`Error::BadSignature`]), malformed JSON or values, another format or
-/// channel, `expires <= now`, and a serial lower than `last.serial` (or
-/// equal with different bytes) ([`Error::Replayed`]).
+/// channel, `expires <= now`, an `issued` in the future or too long before
+/// `expires`, and a serial lower than `last.serial` (or equal with different
+/// bytes) ([`Error::Replayed`]). `now` is taken as at least `last.issued`.
 pub fn verify_manifest(
     manifest: &[u8],
     signature: &[u8],
@@ -124,8 +155,15 @@ pub fn verify_manifest(
     if parsed.channel != channel {
         return Err(Error::WrongChannel { expected: channel.into(), found: parsed.channel });
     }
+    let now = now.max(last.map_or(0, |l| l.issued));
     if parsed.expires <= now {
         return Err(Error::Expired { expires: parsed.expires, now });
+    }
+    if parsed.issued > now.saturating_add(MAX_CLOCK_SKEW) {
+        return Err(Error::Malformed(format!("issued {} is in the future (now {now})", parsed.issued)));
+    }
+    if parsed.expires < parsed.issued || parsed.expires - parsed.issued > MAX_VALIDITY {
+        return Err(Error::Malformed(format!("expires must be at most {MAX_VALIDITY} s after issued")));
     }
     if let Some(last) = last {
         let same_bytes = sha256_hex(manifest) == last.sha256;
@@ -157,20 +195,45 @@ pub fn accept_manifest(
     now: u64,
     state_file: &Path,
 ) -> Result<Manifest> {
+    // Hold a lock on a sibling file for the read-verify-write, so two
+    // concurrent accepts cannot move the serial backward.
+    let lock_path = state_file.with_extension("lock");
+    if let Some(dir) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    lock.lock()?;
     let last = load_last_seen(state_file)?;
     let parsed = verify_manifest(manifest, signature, trusted, channel, now, last.as_ref())?;
-    let state = LastSeen { serial: parsed.serial, sha256: sha256_hex(manifest) };
+    let state = LastSeen { serial: parsed.serial, sha256: sha256_hex(manifest), issued: parsed.issued };
     if last.as_ref() != Some(&state) {
         write_atomic(state_file, &serde_json::to_vec_pretty(&state).expect("state serializes"))?;
     }
     Ok(parsed)
 }
 
+/// Versions are dot-separated decimal numbers without leading zeros, so
+/// each version has exactly one spelling: `156.0.2.01` or `156.0.2.1.0`
+/// could otherwise dodge an `insecure` entry for `156.0.2.1`.
+fn canonical_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0')))
+        && EngineVersion::parse(v).is_some()
+}
+
 fn validate(m: &Manifest) -> Result<()> {
     let bad = |m: String| Err(Error::Malformed(m));
+    if m.serial == u64::MAX {
+        return bad("serial must be less than 2^64 - 1".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
     for c in &m.cores {
-        if c.engine.is_empty() || EngineVersion::parse(&c.version).is_none() {
+        if !neutron_manager::valid_engine(&c.engine) || !canonical_version(&c.version) {
             return bad(format!("core {:?} {:?}: bad engine or version", c.engine, c.version));
+        }
+        // EngineVersion compares 1.0 and 1.0.0 equal; one entry per version.
+        if !seen.insert((c.engine.clone(), c.engine_version())) {
+            return bad(format!("core {} is listed twice", c.label()));
         }
         if c.rollout > 100 {
             return bad(format!("core {}: rollout must be 0 to 100", c.label()));
@@ -179,9 +242,13 @@ fn validate(m: &Manifest) -> Result<()> {
             check_archive(a).map_err(|e| Error::Malformed(format!("core {} {platform}: {e}", c.label())))?;
         }
     }
+    let mut ids = std::collections::HashSet::new();
     for p in &m.particles {
         if p.id.is_empty() || p.version.is_empty() {
             return bad("particle release with empty id or version".into());
+        }
+        if !ids.insert(&p.id) {
+            return bad(format!("particle {} is listed twice", p.id));
         }
         check_archive(&p.archive).map_err(|e| Error::Malformed(format!("particle {}: {e}", p.id)))?;
     }
@@ -192,8 +259,8 @@ fn check_archive(a: &Archive) -> Result<(), String> {
     if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err("sha256 must be 64 lowercase hex characters".into());
     }
-    if !(a.url.starts_with("https://") || a.url.starts_with("file://")) {
-        return Err(format!("url {:?} must be https:// or file://", a.url));
+    if !(a.url.starts_with("https://") || (file_urls_allowed() && a.url.starts_with("file://"))) {
+        return Err(format!("url {:?} must be https://", a.url));
     }
     Ok(())
 }
@@ -321,5 +388,72 @@ mod tests {
         let m = String::from_utf8(manifest_json("stable", 1, NOW + 10, vec![])).unwrap().replace("\"format\": 1", "\"format\": 2").into_bytes();
         let sig = sign_manifest(&m, &[&key]);
         assert!(matches!(verify_manifest(&m, &sig, &[key.public()], "stable", NOW, None), Err(Error::UnsupportedFormat(2))));
+    }
+
+    #[test]
+    fn rejects_entries_that_could_dodge_a_revocation() {
+        let key = SecretKey::generate();
+        let check = |cores: Vec<serde_json::Value>| {
+            let m = manifest_json("stable", 1, NOW + 10, cores);
+            verify_manifest(&m, &sign_manifest(&m, &[&key]), &[key.public()], "stable", NOW, None)
+        };
+        let revoked = || core_release("chromium", "156.0.2.1", 100, true);
+        for twin in ["156.0.2.1", "156.0.2.1.0", "156.0.2.01", "+156.0.2.1"] {
+            assert!(matches!(check(vec![revoked(), core_release("chromium", twin, 100, false)]), Err(Error::Malformed(_))), "{twin}");
+        }
+        assert!(matches!(check(vec![core_release("../../outside", "1.0", 100, false)]), Err(Error::Malformed(_))));
+        // A misspelled field is refused, not read as secure and fully rolled out.
+        let mut typo = core_release("chromium", "156.0.3.1", 0, false);
+        typo["Insecure"] = true.into();
+        assert!(matches!(check(vec![typo]), Err(Error::Malformed(_))));
+        assert!(check(vec![revoked(), core_release("chromium", "156.0.3.1", 100, false)]).is_ok());
+    }
+
+    #[test]
+    fn bounds_issued_expiry_and_serial() {
+        let key = SecretKey::generate();
+        let with = |serial: u64, issued: u64, expires: u64| {
+            let m = String::from_utf8(manifest_json("stable", serial, expires, vec![])).unwrap();
+            let m = serde_json::to_vec(&{
+                let mut v: serde_json::Value = serde_json::from_str(&m).unwrap();
+                v["issued"] = issued.into();
+                v
+            })
+            .unwrap();
+            let sig = sign_manifest(&m, &[&key]);
+            (m, sig)
+        };
+        let day = 24 * 60 * 60;
+        let ok = |(m, sig): (Vec<u8>, Vec<u8>)| verify_manifest(&m, &sig, &[key.public()], "stable", NOW, None);
+        assert!(ok(with(1, NOW - day, NOW + 14 * day)).is_ok());
+        assert!(matches!(ok(with(1, NOW + 2 * MAX_CLOCK_SKEW, NOW + 3 * day)), Err(Error::Malformed(_))), "issued in the future");
+        assert!(matches!(ok(with(1, NOW, NOW + MAX_VALIDITY + 1)), Err(Error::Malformed(_))), "valid too long");
+        assert!(matches!(ok(with(u64::MAX, NOW, NOW + day)), Err(Error::Malformed(_))), "serial at the maximum");
+
+        // Once a manifest issued at T is accepted, a clock set back before T
+        // does not revive manifests that expired before T.
+        let tmp = tempdir();
+        let state = tmp.join("state.json");
+        let (m, sig) = with(5, NOW, NOW + day);
+        accept_manifest(&m, &sig, &[key.public()], "stable", NOW, &state).unwrap();
+        let (old, old_sig) = with(6, NOW - 10 * day, NOW - 5 * day);
+        assert!(matches!(accept_manifest(&old, &old_sig, &[key.public()], "stable", NOW - 20 * day, &state), Err(Error::Expired { .. })));
+    }
+
+    #[test]
+    fn signatures_are_bound_to_manifests_and_bounded() {
+        use ed25519_dalek::Signer;
+        let key = SecretKey::generate();
+        let (m, _) = signed(1, NOW + 10, &key);
+        // A signature over the bare bytes, made by the same key for another
+        // purpose, is not a manifest signature.
+        let bare = format!(
+            r#"{{"signatures":[{{"key":"{}","sig":"{}"}}]}}"#,
+            key.public().to_hex(),
+            hex::encode(key.0.sign(&m).to_bytes())
+        );
+        assert!(matches!(verify_manifest(&m, bare.as_bytes(), &[key.public()], "stable", NOW, None), Err(Error::BadSignature)));
+        let huge = vec![b' '; crate::keys::MAX_SIGNATURE_FILE + 1];
+        assert!(matches!(verify_manifest(&m, &huge, &[key.public()], "stable", NOW, None), Err(Error::MalformedSignature(_))));
     }
 }

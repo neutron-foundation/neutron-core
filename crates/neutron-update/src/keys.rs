@@ -29,7 +29,7 @@ impl fmt::Debug for PublicKey {
 /// A signing key for release tooling. Written as 64 lowercase hex characters
 /// (the 32-byte Ed25519 seed). Its `Debug` output never shows the key.
 #[derive(Clone)]
-pub struct SecretKey(SigningKey);
+pub struct SecretKey(pub(crate) SigningKey);
 
 impl SecretKey {
     /// A new random key from the operating system's random source.
@@ -67,13 +67,27 @@ pub(crate) struct SignatureEntry {
     pub sig: String,
 }
 
-/// Signs the exact manifest bytes with each key and returns the detached
-/// signature file (`manifest.json.sig`). Several keys allow key rotation.
+/// Prefixed to the manifest bytes before signing, so a signature made by the
+/// same key for anything else never verifies as a manifest signature.
+const CONTEXT: &[u8] = b"neutron-update manifest v1\0";
+
+fn signed_bytes(manifest: &[u8]) -> Vec<u8> {
+    [CONTEXT, manifest].concat()
+}
+
+/// Largest signature file accepted (64 KiB): a few signatures for rotation,
+/// not thousands that each cost a verification.
+pub const MAX_SIGNATURE_FILE: usize = 64 << 10;
+
+/// Signs the exact manifest bytes (after a context prefix) with each key and
+/// returns the detached signature file (`manifest.json.sig`). Several keys
+/// allow key rotation.
 pub fn sign_manifest(manifest: &[u8], keys: &[&SecretKey]) -> Vec<u8> {
+    let message = signed_bytes(manifest);
     let file = SignatureFile {
         signatures: keys
             .iter()
-            .map(|k| SignatureEntry { key: k.public().to_hex(), sig: hex::encode(k.0.sign(manifest).to_bytes()) })
+            .map(|k| SignatureEntry { key: k.public().to_hex(), sig: hex::encode(k.0.sign(&message).to_bytes()) })
             .collect(),
     };
     let mut out = serde_json::to_vec_pretty(&file).expect("signature file serializes");
@@ -85,20 +99,25 @@ pub fn sign_manifest(manifest: &[u8], keys: &[&SecretKey]) -> Vec<u8> {
 /// any trusted key's signature verifies; signatures by unknown keys are
 /// ignored.
 pub(crate) fn verify_signature(manifest: &[u8], signature: &[u8], trusted: &[PublicKey]) -> Result<()> {
+    if signature.len() > MAX_SIGNATURE_FILE {
+        return Err(Error::MalformedSignature(format!("larger than {MAX_SIGNATURE_FILE} bytes")));
+    }
     let file: SignatureFile = serde_json::from_slice(signature).map_err(|e| Error::MalformedSignature(e.to_string()))?;
-    let mut saw_trusted = false;
+    let message = signed_bytes(manifest);
+    let mut tried: Vec<PublicKey> = Vec::new();
     for entry in &file.signatures {
         let Ok(key) = PublicKey::from_hex(&entry.key) else { continue };
-        if !trusted.contains(&key) {
+        // Each trusted key gets one verification, however many entries name it.
+        if !trusted.contains(&key) || tried.contains(&key) {
             continue;
         }
-        saw_trusted = true;
+        tried.push(key);
         let bytes: [u8; 64] = decode_fixed(&entry.sig).ok_or_else(|| Error::MalformedSignature("signature must be 128 hex characters".into()))?;
-        if key.0.verify_strict(manifest, &Signature::from_bytes(&bytes)).is_ok() {
+        if key.0.verify_strict(&message, &Signature::from_bytes(&bytes)).is_ok() {
             return Ok(());
         }
     }
-    Err(if saw_trusted { Error::BadSignature } else { Error::UnknownKey })
+    Err(if !tried.is_empty() { Error::BadSignature } else { Error::UnknownKey })
 }
 
 fn decode_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {

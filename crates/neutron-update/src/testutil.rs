@@ -40,11 +40,12 @@ fn make_writable(p: &Path) {
 }
 
 pub fn tempdir() -> Tmp {
+    crate::allow_file_urls(true);
     Tmp(tempfile::Builder::new().prefix("neutron-update-test-").tempdir().unwrap().keep())
 }
 
 pub fn manifest_json(channel: &str, serial: u64, expires: u64, cores: Vec<Value>) -> Vec<u8> {
-    let m = json!({ "format": 1, "channel": channel, "serial": serial, "issued": 1, "expires": expires, "cores": cores, "particles": [] });
+    let m = json!({ "format": 1, "channel": channel, "serial": serial, "issued": expires.saturating_sub(7 * 24 * 60 * 60), "expires": expires, "cores": cores, "particles": [] });
     serde_json::to_vec_pretty(&m).unwrap()
 }
 

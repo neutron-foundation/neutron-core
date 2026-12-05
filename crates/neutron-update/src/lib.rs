@@ -14,10 +14,12 @@ mod usage;
 pub use fetch::{download_verified, extract_tar_gz, fetch_bytes, fetch_manifest, install_core, install_particle};
 pub use keys::{sign_manifest, PublicKey, SecretKey};
 pub use manifest::{
-    accept_manifest, load_last_seen, verify_manifest, Archive, CoreRelease, LastSeen, Manifest, ParticleRelease, FORMAT,
+    accept_manifest, allow_file_urls, load_last_seen, verify_manifest, Archive, CoreRelease, LastSeen, Manifest, ParticleRelease,
+    FORMAT, MAX_CLOCK_SKEW, MAX_VALIDITY,
 };
 pub use policy::{
-    apply_action, current_platform, in_rollout, insecure_installed, major, plan_core_updates, rollout_bucket, select_core,
+    apply_action, current_platform, in_rollout, insecure_installed, major, plan_core_updates, record_revocations, rollout_bucket,
+    select_core,
     Action, InsecureCore, MachineId,
 };
 pub use usage::{collect_garbage, gc_candidates, read_usage, record_use, usage_file, GcReport, GC_AGE};
@@ -66,7 +68,7 @@ impl fmt::Display for Error {
             Error::WrongChannel { expected, found } => write!(f, "manifest is for channel {found:?}, expected {expected:?}"),
             Error::Expired { expires, now } => write!(f, "manifest expired at {expires} (now {now})"),
             Error::Replayed { serial, last } => write!(f, "manifest serial {serial} is not newer than the last accepted serial {last}"),
-            Error::UnsupportedUrl(u) => write!(f, "unsupported URL {u:?}: only https:// and file:// are allowed"),
+            Error::UnsupportedUrl(u) => write!(f, "unsupported URL {u:?}: only https:// is allowed (file:// only when enabled with allow_file_urls)"),
             Error::Download(m) => write!(f, "download failed: {m}"),
             Error::SizeMismatch { expected, actual } => write!(f, "size mismatch: expected {expected} bytes, got {actual}"),
             Error::HashMismatch { expected, actual } => write!(f, "SHA-256 mismatch: expected {expected}, got {actual}"),

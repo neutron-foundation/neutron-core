@@ -85,11 +85,16 @@ pub fn major(version: &str) -> Option<u64> {
 /// insecure, has an archive for `platform`, and whose rollout includes this
 /// machine.
 pub fn select_core<'a>(manifest: &'a Manifest, engine: &str, major_version: u64, platform: &str, machine: &MachineId) -> Option<&'a CoreRelease> {
+    select(manifest, engine, major_version, platform, Some(machine))
+}
+
+/// [`select_core`], ignoring the rollout percentage when `machine` is `None`.
+fn select<'a>(manifest: &'a Manifest, engine: &str, major_version: u64, platform: &str, machine: Option<&MachineId>) -> Option<&'a CoreRelease> {
     manifest
         .cores
         .iter()
         .filter(|r| r.engine == engine && major(&r.version) == Some(major_version))
-        .filter(|r| !r.insecure && r.archives.contains_key(platform) && in_rollout(machine, r))
+        .filter(|r| !r.insecure && r.archives.contains_key(platform) && machine.is_none_or(|m| in_rollout(m, r)))
         .max_by_key(|r| r.engine_version())
 }
 
@@ -108,6 +113,10 @@ pub enum Action {
 /// Installs come before rollbacks, so [`apply_action`] in order never
 /// removes a core before its replacement is present. Installing an engine
 /// or major for the first time is left to the caller (see [`select_core`]).
+///
+/// Every installed insecure core is removed once a good core of its engine
+/// and major is installed or planned, whichever version it is. A machine
+/// that runs an insecure core gets the fix regardless of its rollout.
 pub fn plan_core_updates(manifest: &Manifest, installed: &[InstalledCore], platform: &str, machine: &MachineId) -> Vec<Action> {
     let mut groups: BTreeMap<(String, u64), Vec<&InstalledCore>> = BTreeMap::new();
     for core in installed {
@@ -115,36 +124,72 @@ pub fn plan_core_updates(manifest: &Manifest, installed: &[InstalledCore], platf
             groups.entry((core.info.engine.clone(), m)).or_default().push(core);
         }
     }
+    let version_of = |c: &InstalledCore| EngineVersion::parse(&c.info.version).expect("read_core validated it");
+    let release_of = |c: &InstalledCore| manifest.cores.iter().find(|r| r.engine == c.info.engine && r.engine_version() == version_of(c));
+    let insecure = |c: &InstalledCore| release_of(c).is_some_and(|r| r.insecure);
+    let pulled = |c: &InstalledCore| release_of(c).is_some_and(|r| r.insecure || r.rollout == 0);
     let mut installs = Vec::new();
     let mut rollbacks = Vec::new();
     for ((engine, m), cores) in groups {
-        let Some(target) = select_core(manifest, &engine, m, platform, machine) else { continue };
-        let target_v = target.engine_version();
-        let version_of = |c: &InstalledCore| EngineVersion::parse(&c.info.version).expect("read_core validated it");
+        let has_insecure = cores.iter().any(|c| insecure(c));
+        let target = select(manifest, &engine, m, platform, (!has_insecure).then_some(machine));
         let newest = cores.iter().map(|c| version_of(c)).max().expect("group is not empty");
-        let pulled = |c: &InstalledCore| {
-            manifest.cores.iter().any(|r| {
-                r.engine == c.info.engine && r.engine_version() == version_of(c) && (r.insecure || r.rollout == 0)
-            })
-        };
-        let target_installed = cores.iter().any(|c| version_of(c) == target_v);
-        if target_v > newest {
-            installs.push(Action::Install(target.clone()));
-            continue;
-        }
-        // Roll back only when the newest installed version is halted or
-        // revoked; a newer core installed some other way is left alone.
-        if target_v < newest && cores.iter().any(|c| version_of(c) == newest && pulled(c)) {
-            if !target_installed {
+        let mut removed: Vec<&InstalledCore> = Vec::new();
+        // The good version that pulled cores fall back to, if any.
+        let mut good: Option<String> = None;
+        if let Some(target) = target {
+            let target_v = target.engine_version();
+            let target_installed = cores.iter().any(|c| version_of(c) == target_v);
+            if target_v > newest {
                 installs.push(Action::Install(target.clone()));
+                good = Some(target.version.clone());
+            } else if target_v < newest && cores.iter().any(|c| version_of(c) == newest && pulled(c)) {
+                // Roll back only when the newest installed version is halted
+                // or revoked; a newer core installed some other way is left
+                // alone.
+                if !target_installed {
+                    installs.push(Action::Install(target.clone()));
+                }
+                for c in cores.iter().filter(|c| version_of(c) > target_v && pulled(c)) {
+                    rollbacks.push(Action::RollBack { remove: (*c).clone(), to: target.version.clone() });
+                    removed.push(c);
+                }
+                good = Some(target.version.clone());
+            } else if target_installed {
+                good = Some(target.version.clone());
             }
-            for c in cores.iter().filter(|c| version_of(c) > target_v && pulled(c)) {
-                rollbacks.push(Action::RollBack { remove: (*c).clone(), to: target.version.clone() });
-            }
+        }
+        // No downloadable target: fall back to the newest installed core
+        // that is not pulled.
+        let good = good.or_else(|| cores.iter().filter(|c| !pulled(c)).max_by_key(|c| version_of(c)).map(|c| c.info.version.clone()));
+        let Some(good) = good else { continue };
+        for c in cores.iter().filter(|c| insecure(c) && !removed.contains(c)) {
+            rollbacks.push(Action::RollBack { remove: (*c).clone(), to: good.clone() });
         }
     }
     installs.extend(rollbacks);
     installs
+}
+
+/// Adds the manifest's insecure releases to `root`'s revocation list
+/// ([`neutron_manager::REVOKED_FILE`]), which the launcher reads so it never
+/// starts a particle on a revoked core, even offline. Call it with every
+/// accepted manifest, for each store root the updater manages. Entries are
+/// never dropped: a release once revoked stays revoked.
+pub fn record_revocations(root: &Path, manifest: &Manifest) -> io::Result<()> {
+    let mut list = neutron_manager::revoked(root);
+    let before = list.len();
+    for r in manifest.cores.iter().filter(|r| r.insecure) {
+        let name = r.label();
+        if !list.contains(&name) {
+            list.push(name);
+        }
+    }
+    if list.len() == before && root.join(neutron_manager::REVOKED_FILE).exists() {
+        return Ok(());
+    }
+    list.sort();
+    write_atomic(&root.join(neutron_manager::REVOKED_FILE), &serde_json::to_vec_pretty(&list).expect("list serializes"))
 }
 
 /// Carries out one [`Action`]: installs into `root`, or removes the rolled
@@ -198,7 +243,7 @@ mod tests {
 
     fn manifest(cores: Vec<Value>) -> Manifest {
         let key = SecretKey::generate();
-        let m = manifest_json("stable", 1, u64::MAX, cores);
+        let m = manifest_json("stable", 1, 86_400, cores);
         verify_manifest(&m, &sign_manifest(&m, &[&key]), &[key.public()], "stable", 0, None).unwrap()
     }
 
@@ -324,6 +369,51 @@ mod tests {
         let narrowed = manifest(vec![core_release("chromium", "156.0.1.1", 100, false), core_release("chromium", "156.0.2.1", 1, false)]);
         let out = (0..100).map(machine).find(|id| rollout_bucket(id, "chromium", "156.0.2.1") >= 1).unwrap();
         assert!(plan_core_updates(&narrowed, &have, p, &out).is_empty());
+    }
+
+    #[test]
+    fn removes_every_insecure_core() {
+        let p = current_platform();
+        // The fix is in a 10% rollout; a machine outside it that runs the
+        // insecure version still gets it.
+        let m = manifest(vec![core_release("chromium", "156.0.1.1", 100, true), core_release("chromium", "156.0.2.1", 10, false)]);
+        let out = (0..100).map(machine).find(|id| rollout_bucket(id, "chromium", "156.0.2.1") >= 10).unwrap();
+        let have = [installed("chromium", "156.0.1.1")];
+        assert_eq!(
+            plan_core_updates(&m, &have, p, &out),
+            vec![Action::Install(m.cores[1].clone()), Action::RollBack { remove: have[0].clone(), to: "156.0.2.1".into() }]
+        );
+        // An insecure core that is not the newest installed one.
+        let m = manifest(vec![core_release("chromium", "156.0.1.1", 100, true), core_release("chromium", "156.0.2.1", 100, false)]);
+        let have = [installed("chromium", "156.0.1.1"), installed("chromium", "156.0.2.1")];
+        assert_eq!(plan_core_updates(&m, &have, p, &machine(1)), vec![Action::RollBack { remove: have[0].clone(), to: "156.0.2.1".into() }]);
+        // Nothing downloadable, but a good older copy is installed.
+        let m = manifest(vec![core_release("chromium", "156.0.2.1", 100, true)]);
+        assert_eq!(plan_core_updates(&m, &have, p, &machine(1)), vec![Action::RollBack { remove: have[1].clone(), to: "156.0.1.1".into() }]);
+        // No good core at all: nothing to fall back to (the launcher refuses
+        // the revoked one through the revocation list).
+        assert!(plan_core_updates(&m, &have[1..], p, &machine(1)).is_empty());
+    }
+
+    #[test]
+    fn revocations_are_recorded_for_the_launcher() {
+        let tmp = tempdir();
+        let root = tmp.join("cores");
+        let store = Store::new(vec![root.clone()]);
+        for v in ["156.0.1.1", "156.0.2.1"] {
+            let d = tmp.join(format!("src-{v}"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("host"), "x").unwrap();
+            fs::write(d.join("core.json"), format!(r#"{{"engine":"chromium","version":"{v}","host":"host"}}"#)).unwrap();
+            store.install_dir(&d, &root).unwrap();
+        }
+        let reqs = neutron_manager::parse_requirements(serde_json::json!({ "chromium": "^156" }).as_object().unwrap()).unwrap();
+        assert_eq!(store.resolve(&reqs).unwrap().info.version, "156.0.2.1");
+        record_revocations(&root, &manifest(vec![core_release("chromium", "156.0.2.1", 100, true)])).unwrap();
+        assert_eq!(store.resolve(&reqs).unwrap().info.version, "156.0.1.1");
+        // A later manifest that no longer lists it does not un-revoke it.
+        record_revocations(&root, &manifest(vec![])).unwrap();
+        assert_eq!(store.resolve(&reqs).unwrap().info.version, "156.0.1.1");
     }
 
     #[test]
