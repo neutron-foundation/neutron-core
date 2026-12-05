@@ -50,7 +50,7 @@ jobs:
       - name: Install build and display tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake ninja-build xvfb xauth libx11-dev \
+          sudo apt-get install -y -qq cmake ninja-build xvfb xauth xdotool libx11-dev \
             libnss3 libgbm1 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 \
             libasound2t64 libgtk-3-0t64 libcups2t64 libxshmfence1
       - name: Build the host and assemble the cores

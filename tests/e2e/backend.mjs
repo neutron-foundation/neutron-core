@@ -3,7 +3,7 @@
 // both ends.
 //   node tests/e2e/backend.mjs <neutron binary>
 // Needs Chromium and Node cores in NEUTRON_CORES and, on Linux, a display.
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -72,6 +72,10 @@ try {
 	const saved = JSON.parse(readFileSync(join(data, 'particles/dev.neutron.examples.counter/data/count.json'), 'utf8'))
 	report(saved.count === 2, 'the backend writes to app.info().dataDir')
 
+	// The menu's accelerator, pressed as a real key, reaches the backend.
+	execFileSync('xdotool', ['search', '--name', '^Counter on', 'windowfocus', '--sync', 'key', 'ctrl+shift+a'])
+	report(await until(async () => (await evaluate(`document.getElementById('count').textContent`)) === '3'), 'a menu accelerator reaches the backend as menu.clicked', 'Ctrl+Shift+A')
+
 	// Closing the last window: the SDK's default quits, and everything exits.
 	await evaluate(`window.close(); 1`).catch(() => {})
 	const code = await Promise.race([child.exited, sleep(15000).then(() => 'timeout')])
@@ -79,7 +83,7 @@ try {
 
 	// The count survives a restart.
 	child = start()
-	report(await until(async () => (await evaluate(`document.getElementById('count').textContent`)) === '2'), 'state persists across runs')
+	report(await until(async () => (await evaluate(`document.getElementById('count').textContent`)) === '3'), 'state persists across runs')
 
 	// The backend dying quits the app.
 	const backendPid = Number(
