@@ -87,6 +87,10 @@ Payloads must be JSON-serializable.
 
 `particle://app/<path>` serves `<content>/<path>`; `/` serves `index.html`. The scheme is standard, secure, and allows `fetch`. Paths are resolved after following symlinks, and anything that ends up outside the content directory returns 404, as does any missing file.
 
+## Test hooks (test-only)
+
+`--neutron-test-hooks` exists only for tests such as `tests/conformance/run.mjs`; launchers never pass it. With it, the host adds the capability `test-hooks` and accepts one more request, `test.evaluate` (`windowId`, `script`): it evaluates `script` in the window's main frame, in the page's own script world, awaits the result if it is a promise, and returns it as `value` (JSON; `undefined` becomes `null`). A thrown exception or rejection gives an `internal` error. Without the switch, `test.evaluate` gets `unknown_method`. It lets tests drive pages on hosts that have no `devtools` capability.
+
 ## Backend channel
 
 A particle backend (Phase 2) talks to the launcher with the same framing over the backend's stdin and stdout, acting as a controller. The launcher forwards backend requests for `window.*`, `webview.*`, `ipc.send`, and `dialog.*` to the host, renumbering IDs, and forwards host requests and events to the backend. It answers `app.*`, `shell.*`, and `clipboard.*` itself; see `docs/backend-api.md`.

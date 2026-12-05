@@ -1,0 +1,40 @@
+// The page bridge, injected at document start into the main frame of every
+// page. It defines window.neutron only on allowed origins; the host checks
+// the origin again, natively, for every message. The host replaces the
+// three placeholder arguments at the end with JSON literals. The token
+// proves a message came from this closure in the main frame, not from a
+// subframe that can also reach the message handler.
+(function (id, token, allowed) {
+  if (!allowed.includes(location.protocol + '//' + location.host)) return;
+  const handlers = window.webkit && window.webkit.messageHandlers;
+  const handler = handlers && handlers.neutron;
+  if (!handler) return;
+  const post = handler.postMessage.bind(handler);
+  const listeners = new Map();
+  const norm = (v) => (v === undefined ? null : v);
+  const call = (msg) =>
+    post(JSON.stringify(Object.assign({ token }, msg))).then(
+      (r) => (r === '' || r == null ? undefined : JSON.parse(r)),
+      (e) => { throw new Error(typeof e === 'string' ? e : (e && e.message) || String(e)); },
+    );
+  Object.defineProperty(window, '__neutronDeliver', {
+    value: (m) => {
+      for (const l of [...(listeners.get(m.channel) || [])]) {
+        try { l(m.payload); } catch (e) { setTimeout(() => { throw e; }); }
+      }
+    },
+  });
+  const neutron = Object.freeze({
+    invoke: (channel, payload) => call({ type: 'invoke', channel: String(channel), payload: norm(payload) }),
+    send: (channel, payload) => { call({ type: 'send', channel: String(channel), payload: norm(payload) }).catch(() => {}); },
+    on: (channel, listener) => {
+      if (typeof listener !== 'function') throw new TypeError('listener must be a function');
+      channel = String(channel);
+      if (!listeners.has(channel)) listeners.set(channel, new Set());
+      listeners.get(channel).add(listener);
+      return () => { listeners.get(channel).delete(listener); };
+    },
+    particle: Object.freeze({ id }),
+  });
+  Object.defineProperty(window, 'neutron', { value: neutron, enumerable: true });
+})(__ID__, __TOKEN__, __ALLOWED__);

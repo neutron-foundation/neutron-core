@@ -1,16 +1,17 @@
 // Core protocol conformance test. Every core host must pass it.
 //   node tests/conformance/run.mjs <core host executable> [extra host switches...]
 // Needs a display on Linux (xvfb-run). Prints PASS/FAIL lines; exits 1 on failure.
-// Checks that need the DevTools endpoint run only for hosts that report the
-// "devtools" capability; every other check uses the protocol alone.
-import { spawn } from 'node:child_process'
+// Checks that drive the page use the test hooks (test.evaluate) when the host
+// reports the "test-hooks" capability, otherwise the DevTools endpoint when it
+// reports "devtools"; with neither they are skipped. Every other check uses
+// the protocol alone.
 import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { startHost, sleep } from './host.mjs'
 
 const [hostExe, ...extra] = process.argv.slice(2)
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let failed = false
 const report = (ok, name, detail = '') => {
 	if (ok === false) failed = true
@@ -39,9 +40,8 @@ const server = createServer((_, res) => res.end('<!doctype html><title>foreign</
 await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const foreign = `http://127.0.0.1:${server.address().port}/`
 
-// --- Protocol client.
 const port = 9341
-const child = spawn(
+const host = startHost(
 	hostExe,
 	[
 		'--neutron-particle=dev.neutron.conformance',
@@ -50,96 +50,31 @@ const child = spawn(
 		`--neutron-debug-port=${port}`,
 		...extra,
 	],
-	{ stdio: ['pipe', 'pipe', 'pipe'] },
+	{ debugPort: port },
 )
-let stderr = ''
-child.stderr.on('data', (d) => (stderr += d))
-const exited = new Promise((r) => child.on('exit', (code, signal) => r({ code, signal })))
+const { request, waitEvent, invokeHandlers, messages } = host
 
-let buffer = Buffer.alloc(0)
-const waiters = []
-const messages = []
-let nextId = 1
-const pending = new Map()
-const invokeHandlers = new Map()
-
-function write(msg) {
-	const body = Buffer.from(JSON.stringify(msg))
-	const header = Buffer.alloc(4)
-	header.writeUInt32LE(body.length)
-	child.stdin.write(Buffer.concat([header, body]))
-}
-child.stdout.on('data', (d) => {
-	buffer = Buffer.concat([buffer, d])
-	while (buffer.length >= 4) {
-		const n = buffer.readUInt32LE(0)
-		if (buffer.length < 4 + n) break
-		const msg = JSON.parse(buffer.subarray(4, 4 + n).toString())
-		buffer = buffer.subarray(4 + n)
-		handle(msg)
-	}
-})
-function handle(msg) {
-	if (msg.method) {
-		const h = invokeHandlers.get(msg.params?.channel)
-		if (msg.method !== 'ipc.invoke' || !h) {
-			write({ id: msg.id, error: { code: 'no_handler', message: `no handler for ${msg.params?.channel}` } })
-			return
-		}
-		Promise.resolve(h(msg.params)).then(
-			(value) => write({ id: msg.id, result: { value } }),
-			(e) => write({ id: msg.id, error: { code: 'internal', message: e.message } }),
-		)
-		return
-	}
-	if (msg.id !== undefined && pending.has(msg.id)) {
-		pending.get(msg.id)(msg)
-		pending.delete(msg.id)
-		return
-	}
-	messages.push(msg)
-	for (const w of [...waiters]) if (w.test(msg)) (waiters.splice(waiters.indexOf(w), 1), w.resolve(msg))
-}
-function request(method, params = {}) {
-	const id = nextId++
-	write({ id, method, params })
-	return new Promise((r) => pending.set(id, r))
-}
-function waitEvent(test, ms = 15000) {
-	const seen = messages.find(test)
-	if (seen) return Promise.resolve(seen)
-	return new Promise((resolve, reject) => {
-		const w = { test, resolve }
-		waiters.push(w)
-		setTimeout(() => reject(new Error('timed out waiting for event')), ms)
-	})
-}
-
-// --- DevTools helpers, to drive the page.
-async function evaluate(urlPrefix, expression) {
-	for (let i = 0; i < 100; i++) {
-		try {
-			const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-			const t = list.find((t) => t.type === 'page' && t.url.startsWith(urlPrefix))
-			if (t) {
-				const ws = new WebSocket(t.webSocketDebuggerUrl)
-				await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)))
-				const reply = new Promise((r) => (ws.onmessage = (m) => r(JSON.parse(m.data))))
-				ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }))
-				const msg = await reply
-				ws.close()
-				if (msg.result?.exceptionDetails) return { error: msg.result.exceptionDetails.exception?.description ?? 'exception' }
-				return { value: msg.result?.result?.value }
-			}
-		} catch {}
-		await sleep(200)
-	}
-	throw new Error(`no page at ${urlPrefix}`)
-}
+// Bridge calls a page could forge without window.neutron, one per engine's
+// native channel. Each resolves to a description of what happened.
+const forgeScript = `(async () => {
+  const msg = { type: 'invoke', channel: 'steal', payload: null }
+  const out = []
+  if (typeof window.neutronQuery === 'function')
+    out.push(await new Promise((resolve) => window.neutronQuery({ request: JSON.stringify(msg),
+      onSuccess: (r) => resolve('allowed: ' + r), onFailure: (c, m) => resolve('denied: ' + m) })))
+  const wk = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.neutron
+  if (wk)
+    for (const m of [msg, { ...msg, type: 'send' }])
+      out.push(await Promise.resolve(wk.postMessage(JSON.stringify(m))).then((r) => 'allowed: ' + r, (e) => 'denied: ' + (e && e.message || e)))
+  if (window.chrome && window.chrome.webview) {
+    for (const m of [msg, { ...msg, type: 'send' }]) window.chrome.webview.postMessage(JSON.stringify(m))
+    out.push('posted to chrome.webview')
+  }
+  return out.length ? out.join('; ') : 'no bridge channel'
+})()`
 
 try {
-	const hello = await waitEvent((m) => m.event === 'core.hello')
-	const caps = hello.params.capabilities ?? []
+	const hello = await host.hello()
 	report(hello.params.protocol === 1 && typeof hello.params.engine === 'string', 'core.hello reports protocol 1 and an engine', `${hello.params.engine} ${hello.params.engineVersion}`)
 	report((await request('no.such.method')).error?.code === 'unknown_method', 'unknown methods get unknown_method')
 	report((await request('webview.navigate', { windowId: 999, url: 'about:blank' })).error?.code === 'no_window', 'requests for a missing window get no_window')
@@ -150,8 +85,12 @@ try {
 	const loaded = await waitEvent((m) => m.event === 'webview.loaded' && m.params.windowId === windowId)
 	report(loaded.params.url.startsWith('particle://app/'), 'webview.loaded fires for the main frame', loaded.params.url)
 
-	if (caps.includes('devtools')) {
+	if (host.driver()) {
+		const evaluate = (urlPrefix, script) => host.evaluate(windowId, urlPrefix, script)
 		const app = 'particle://app/'
+		report(true, `pages are driven through ${host.driver()}`)
+		if (host.driver() !== 'devtools' && host.caps().includes('devtools'))
+			report((await host.devtoolsEvaluate(app, `location.href`)).value?.startsWith(app), 'the DevTools endpoint reaches the page')
 		report((await evaluate(app, `neutron.particle.id`)).value === 'dev.neutron.conformance', 'the particle page gets window.neutron with its particle ID')
 
 		invokeHandlers.set('add', ({ payload, origin }) => ({ sum: payload.a + payload.b, origin }))
@@ -186,17 +125,19 @@ try {
 		const bridge = await evaluate(foreign, `typeof window.neutron`)
 		report(bridge.value === 'undefined', 'a foreign origin gets no window.neutron')
 		invokeHandlers.set('steal', () => 'stolen')
-		const forged = await evaluate(
-			foreign,
-			`new Promise((resolve) => typeof window.neutronQuery !== 'function' ? resolve('no query function') :
-			  window.neutronQuery({ request: JSON.stringify({ type: 'invoke', channel: 'steal', payload: null }), onSuccess: (r) => resolve('allowed: ' + r), onFailure: (c, m) => resolve('denied: ' + m) }))`,
+		const forged = await evaluate(foreign, forgeScript)
+		await sleep(1000)
+		const leaked = messages.filter((m) => m.params?.channel === 'steal')
+		report(
+			!String(forged.value).includes('allowed') && leaked.length === 0,
+			'a foreign origin cannot forge bridge calls',
+			`${forged.value ?? forged.error}; reached the controller: ${leaked.length}`,
 		)
-		report(!String(forged.value).startsWith('allowed'), 'a foreign origin cannot forge bridge calls', forged.value)
 
 		const popup = await evaluate(foreign, `String(window.open('about:blank'))`)
 		report(popup.value === 'null', 'page popups are blocked', popup.value)
 	} else {
-		report(null, 'page bridge, particle:// and origin checks', 'host has no devtools capability; covered by its own tests')
+		report(null, 'page bridge, particle:// and origin checks', 'host has neither test-hooks nor devtools')
 	}
 
 	await request('window.setTitle', { windowId, title: 'Renamed' })
@@ -206,14 +147,14 @@ try {
 
 	// The host must exit when its controller goes away.
 	await request('window.create', { url: 'about:blank', show: false })
-	child.stdin.end()
-	const exit = await Promise.race([exited, sleep(15000).then(() => null)])
+	host.child.stdin.end()
+	const exit = await Promise.race([host.exited, sleep(15000).then(() => null)])
 	report(exit !== null, 'the host exits when its stdin closes', exit ? `code ${exit.code}` : 'still running after 15 s')
 } catch (e) {
 	report(false, 'conformance run crashed', e.message)
-	console.log(stderr.slice(-3000))
+	console.log(host.stderr().slice(-3000))
 } finally {
-	child.kill('SIGKILL')
+	host.child.kill('SIGKILL')
 	server.close()
 	await sleep(500)
 	rmSync(work, { recursive: true, force: true, maxRetries: 5 })

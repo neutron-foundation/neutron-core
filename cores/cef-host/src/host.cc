@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
 
 #include "channel.h"
@@ -27,6 +28,8 @@ constexpr int kProtocolVersion = 1;
 // Settings shared by every part of the browser process.
 
 Settings g_settings;
+// --neutron-test-hooks: accept test.evaluate. Test-only; see docs/protocol.md.
+bool g_test_hooks = false;
 
 // Every value of a repeatable switch. CefCommandLine::GetSwitches keeps only
 // the last one, so read argv directly.
@@ -157,6 +160,47 @@ struct Subscription {
 };
 std::map<int64_t, Subscription> g_subscriptions;
 
+// test.evaluate requests waiting for their page result, by nonce.
+std::map<std::string, int> g_evaluations;
+
+// Runs a test.evaluate script in the main frame; the page reports the result
+// through the query function, which every frame has, as a "test.result".
+constexpr char kEvaluateScript[] = R"JS((function (nonce, script) {
+  const report = (msg) => window.neutronQuery({
+    request: JSON.stringify(Object.assign({ type: 'test.result', nonce }, msg)),
+    persistent: false, onSuccess: () => {}, onFailure: () => {},
+  });
+  Promise.resolve().then(() => (0, eval)(script)).then(
+    (v) => report({ value: v === undefined ? null : v }),
+    (e) => report({ error: String((e && e.stack) || e) }));
+})(%NONCE%, %SCRIPT%);)JS";
+
+// Answers a pending test.evaluate from a test.result query. Returns false for
+// any other query.
+bool HandleTestResult(CefRefPtr<CefFrame> frame, const CefString& request) {
+  if (!g_test_hooks || !frame->IsMain())
+    return false;
+  CefRefPtr<CefValue> parsed = CefParseJSON(request, JSON_PARSER_RFC);
+  if (!parsed || parsed->GetType() != VTYPE_DICTIONARY)
+    return false;
+  Dict message = parsed->GetDictionary();
+  if (message->GetString("type").ToString() != "test.result")
+    return false;
+  auto it = g_evaluations.find(message->GetString("nonce").ToString());
+  if (it == g_evaluations.end())
+    return false;
+  int id = it->second;
+  g_evaluations.erase(it);
+  if (message->HasKey("error")) {
+    Channel::Get()->Fail(id, "internal", message->GetString("error").ToString());
+  } else {
+    Dict result = NewDict();
+    result->SetValue("value", message->GetValue("value"));
+    Channel::Get()->Respond(id, result);
+  }
+  return true;
+}
+
 class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
  public:
   bool OnQuery(CefRefPtr<CefBrowser> browser,
@@ -165,6 +209,10 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
                const CefString& request,
                bool persistent,
                CefRefPtr<Callback> callback) override {
+    if (HandleTestResult(frame, request)) {
+      callback->Success("");
+      return true;
+    }
     // The origin check is the security boundary: the query function exists
     // in every frame, so pages that never got window.neutron can still call it.
     std::string url = frame->GetURL().ToString();
@@ -463,6 +511,17 @@ void HandleRequest(int id, const std::string& method, Dict p) {
                                              : FILE_DIALOG_OPEN;
     browser->GetHost()->RunFileDialog(mode, p->GetString("title"), CefString(), {},
                                       new FileDialogCallback(id));
+  } else if (method == "test.evaluate" && g_test_hooks) {
+    if (!need_browser(browser))
+      return;
+    static std::mt19937_64 random{std::random_device{}()};
+    std::string nonce = std::to_string(random());
+    g_evaluations[nonce] = id;
+    std::string script = kEvaluateScript;
+    script.replace(script.find("%NONCE%"), 7, JSONString(nonce));
+    script.replace(script.find("%SCRIPT%"), 8, JSONString(p->GetString("script").ToString()));
+    CefRefPtr<CefFrame> frame = browser->GetMainFrame();
+    frame->ExecuteJavaScript(script, frame->GetURL(), 0);
   } else {
     ch->Fail(id, "unknown_method", method);
   }
@@ -584,6 +643,8 @@ void App::OnContextInitialized() {
   const char* names[] = {"window", "webview", "ipc", "dialog", "devtools"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
     caps->SetString(i, names[i]);
+  if (g_test_hooks)
+    caps->SetString(caps->GetSize(), "test-hooks");
   Dict hello = NewDict();
   hello->SetInt("protocol", kProtocolVersion);
   hello->SetString("engine", "chromium");
@@ -642,6 +703,7 @@ int RunBrowser(const CefMainArgs& main_args,
   if (profile.empty())
     return 2;
   g_settings = Settings::FromCommandLine(command_line);
+  g_test_hooks = command_line->HasSwitch("neutron-test-hooks");
   Channel::Open();
 
   CefString(&settings.root_cache_path) = profile;
