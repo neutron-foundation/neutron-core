@@ -99,9 +99,9 @@ Payloads must be JSON-serializable.
 | Submenu | `label`, `submenu` (array of items), optional `enabled` |
 | Role | `role` (see below), optional `label`, `accelerator`, `enabled`, `visible`. Application menu only. |
 
-In the application menu, an item with `visible: false` is not shown, but its accelerator still chooses it. Other menus ignore `visible`.
+In the application menu, an item with `visible: false` is not shown, but its accelerator still chooses it; separators left first, last, or next to each other by hidden items are not shown either. Submenus and other menus ignore `visible`.
 
-Normal and checkbox items may have an `accelerator`, a key combination such as `CmdOrCtrl+Shift+N`: modifiers joined with `+`, then one key. Modifiers: `Cmd` (`Command`), `Ctrl` (`Control`), `CmdOrCtrl` (`CommandOrControl`; Cmd on macOS, Ctrl elsewhere), `Alt` (`Option`), `Shift`, `Super` (`Meta`; Cmd on macOS). Keys: a single printable character, `F1` to `F24`, `Enter` (`Return`), `Tab`, `Space`, `Backspace`, `Delete`, `Escape` (`Esc`), `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Plus` (also written as a trailing `++`, as in `Ctrl++`, or a bare `+`). Names are case-insensitive. In the application menu a malformed accelerator is `bad_params`, and pressing the combination chooses the item; popup and tray menus ignore accelerators.
+Normal and checkbox items may have an `accelerator`, a key combination such as `CmdOrCtrl+Shift+N`: modifiers joined with `+`, then one key. Modifiers: `Cmd` (`Command`), `Ctrl` (`Control`), `CmdOrCtrl` (`CommandOrControl`; Cmd on macOS, Ctrl elsewhere), `Alt` (`Option`), `Shift`, `Super` (`Meta`; Cmd on macOS). Keys: a single printable character, `F1` to `F24`, `Enter` (`Return`), `Tab`, `Space`, `Backspace`, `Delete`, `Escape` (`Esc`), `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Plus` (also written as a trailing `++`, as in `Ctrl++`, or a bare `+`; it is the +/= key with or without Shift, and the keypad +). Names are case-insensitive. An empty accelerator is the same as none; a role item then keeps its default key. In the application menu a malformed accelerator is `bad_params`, and pressing the combination chooses the item; popup and tray menus ignore accelerators.
 
 ### Application menu
 

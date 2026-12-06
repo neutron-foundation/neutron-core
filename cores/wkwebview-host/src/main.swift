@@ -713,7 +713,8 @@ final class AppMenu: NSObject, NSMenuItemValidation {
   }
 
   func applyAccelerator(_ value: Any?, to entry: NSMenuItem) throws {
-    guard let value else { return }
+    // An empty accelerator is the same as none.
+    guard let value, (value as? String) != "" else { return }
     guard let text = value as? String, let parsed = parseAccelerator(text) else {
       throw MenuError(message: "bad accelerator \(jsonText(value))")
     }
@@ -764,7 +765,28 @@ final class AppMenu: NSObject, NSMenuItemValidation {
       try applyAccelerator(item["accelerator"], to: entry)
       out.append(hide(entry, item))
     }
+    hideStraySeparators(out)
     return out
+  }
+
+  // Hides separators that would show first, last, or next to each other once
+  // hidden items are left out.
+  func hideStraySeparators(_ items: [NSMenuItem]) {
+    var shownSince = false
+    var lastKept: NSMenuItem?
+    for entry in items {
+      if entry.isSeparatorItem {
+        if shownSince {
+          shownSince = false
+          lastKept = entry
+        } else {
+          entry.isHidden = true
+        }
+      } else if !entry.isHidden {
+        shownSince = true
+      }
+    }
+    if !shownSince { lastKept?.isHidden = true }
   }
 
   // A hidden item is not shown, but its key equivalent still works.

@@ -97,11 +97,12 @@ async function appMenuChecks(windowId) {
 				{ id: 'off', label: 'Off', enabled: false },
 				{ type: 'separator' },
 				{ id: 'wrap', label: 'Wrap', type: 'checkbox', checked: true },
-				{ label: 'More', submenu: [{ id: 'deep', label: 'Deep', accelerator: 'Alt+Plus' }, { id: 'bare', label: 'Bare', accelerator: '+' }] },
+				{ label: 'More', submenu: [{ id: 'deep', label: 'Deep', accelerator: 'Alt+Plus' }, { id: 'bare', label: 'Bare', accelerator: '+' }, { id: 'plain', label: 'Plain', accelerator: '' }] },
 				{ id: 'secret', label: 'Secret', accelerator: 'CmdOrCtrl+Shift+K', visible: false },
 			],
 		},
-		{ label: 'Edit', submenu: [{ role: 'copy' }, { role: 'paste', label: 'Paste Here', enabled: false }] },
+		// The separator would end the menu once the hidden item is left out.
+		{ label: 'Edit', submenu: [{ role: 'copy' }, { role: 'paste', label: 'Paste Here', enabled: false }, { type: 'separator' }, { id: 'ghost', label: 'Ghost', visible: false }] },
 		{ label: 'Gone', enabled: false, submenu: [{ id: 'x', label: 'X' }] },
 	]
 	report((await setMenu(menu)).result !== undefined, 'menu.setApplicationMenu accepts a menu')
@@ -121,7 +122,7 @@ async function appMenuChecks(windowId) {
 				['Off', false, false, '', '', null],
 				'-',
 				['Wrap', true, true, '', '', null],
-				['More', true, false, '', '', [['Deep', true, false, 'plus', 'alt', null], ['Bare', true, false, 'plus', '', null]]],
+				['More', true, false, '', '', [['Deep', true, false, 'plus', 'alt', null], ['Bare', true, false, 'plus', '', null], ['Plain', true, false, '', '', null]]],
 			],
 		],
 		['Edit', true, false, '', '', [['Copy', '?', false, 'c', cmd, null], ['Paste Here', false, false, 'v', cmd, null]]],

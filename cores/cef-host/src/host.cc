@@ -410,6 +410,9 @@ class Client : public CefClient,
 // The application menu (defined below, after the popup menu).
 void AttachMenuBar(int window_id);
 bool RunAppCommand(int window_id, int command);
+// A window keeps one accelerator per command ID, so an item's extra keys
+// (Plus) use the item's command plus multiples of this.
+constexpr int kAcceleratorAlias = 100000;
 
 // Alloy style gives a bare web view: no Chrome tabs, shortcuts, or
 // browser windows that would bypass the Client and outlive the controller.
@@ -465,7 +468,7 @@ class WindowDelegate : public CefWindowDelegate {
   }
   CefSize GetPreferredSize(CefRefPtr<CefView>) override { return size_; }
   bool OnAccelerator(CefRefPtr<CefWindow>, int command_id) override {
-    return RunAppCommand(id_, command_id);
+    return RunAppCommand(id_, command_id % kAcceleratorAlias);
   }
 #if defined(__linux__)
   // Desktop files match windows by WM_CLASS on X11 and app_id on Wayland.
@@ -763,16 +766,28 @@ bool SetAccel(AppItem& item, const std::string& text, std::string& error) {
   return true;
 }
 
-// Drops separators left first, last, or doubled by left-out items.
+// Drops separators that would show first, last, or next to each other once
+// hidden items are left out. Hidden items stay, for their accelerators.
 void TidySeparators(std::vector<AppItem>& items) {
   std::vector<AppItem> out;
+  bool shown_since = false;  // a shown item since the start or the last kept separator
   for (AppItem& item : items) {
-    if (item.kind == AppItem::kSeparator && (out.empty() || out.back().kind == AppItem::kSeparator))
-      continue;
+    if (item.kind == AppItem::kSeparator) {
+      if (!shown_since)
+        continue;
+      shown_since = false;
+    } else if (item.visible) {
+      shown_since = true;
+    }
     out.push_back(std::move(item));
   }
-  if (!out.empty() && out.back().kind == AppItem::kSeparator)
-    out.pop_back();
+  // A kept separator with nothing shown after it would end the menu.
+  if (!shown_since)
+    for (size_t i = out.size(); i-- > 0;)
+      if (out[i].kind == AppItem::kSeparator) {
+        out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
   items = std::move(out);
 }
 
@@ -845,6 +860,7 @@ bool ParseAppItems(CefRefPtr<CefListValue> list, int depth, int& count, std::vec
         return false;
       }
       item.kind = AppItem::kSubmenu;
+      item.visible = true;  // visible applies to items, not submenus
       if (!ParseAppItems(d->GetList("submenu"), depth + 1, count, item.items, error))
         return false;
       out.push_back(std::move(item));
@@ -1027,9 +1043,17 @@ class MenuBarButton : public CefMenuButtonDelegate {
 
 void BindAccelerators(CefRefPtr<CefWindow> window, const std::vector<AppItem>& items) {
   for (const AppItem& item : items) {
-    if (item.has_accel && item.bind && item.enabled)
+    if (item.has_accel && item.bind && item.enabled) {
       window->SetAccelerator(item.command, item.accel.key_code, item.accel.shift, item.accel.ctrl,
                              item.accel.alt, true);
+      // Plus is the +/= key with or without Shift, and the keypad +.
+      if (item.accel.key == "plus") {
+        window->SetAccelerator(item.command + kAcceleratorAlias, 0xBB, !item.accel.shift, item.accel.ctrl,
+                               item.accel.alt, true);
+        window->SetAccelerator(item.command + 2 * kAcceleratorAlias, 0x6B, item.accel.shift, item.accel.ctrl,
+                               item.accel.alt, true);
+      }
+    }
     if (item.enabled)
       BindAccelerators(window, item.items);
   }

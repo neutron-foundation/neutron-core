@@ -637,16 +637,28 @@ bool SetAccel(AppItem& item, const std::string& text, std::string& error) {
   return true;
 }
 
-// Drops separators left first, last, or doubled by left-out items.
+// Drops separators that would show first, last, or next to each other once
+// hidden items are left out. Hidden items stay, for their accelerators.
 void TidySeparators(std::vector<AppItem>& items) {
   std::vector<AppItem> out;
+  bool shown_since = false;  // a shown item since the start or the last kept separator
   for (AppItem& item : items) {
-    if (item.kind == AppItem::kSeparator && (out.empty() || out.back().kind == AppItem::kSeparator))
-      continue;
+    if (item.kind == AppItem::kSeparator) {
+      if (!shown_since)
+        continue;
+      shown_since = false;
+    } else if (item.visible) {
+      shown_since = true;
+    }
     out.push_back(std::move(item));
   }
-  if (!out.empty() && out.back().kind == AppItem::kSeparator)
-    out.pop_back();
+  // A kept separator with nothing shown after it would end the menu.
+  if (!shown_since)
+    for (size_t i = out.size(); i-- > 0;)
+      if (out[i].kind == AppItem::kSeparator) {
+        out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
   items = std::move(out);
 }
 
@@ -718,6 +730,7 @@ bool ParseAppItems(const json& list, int depth, int& count, std::vector<AppItem>
         return false;
       }
       item.kind = AppItem::kSubmenu;
+      item.visible = true;  // visible applies to items, not submenus
       if (!ParseAppItems(d["submenu"], depth + 1, count, item.items, error))
         return false;
       out.push_back(std::move(item));
@@ -999,8 +1012,11 @@ bool MatchAccelerator(HWND hwnd, UINT vk, bool run) {
   auto held = [](int key) { return (GetKeyState(key) & 0x8000) != 0; };
   bool ctrl = held(VK_CONTROL), alt = held(VK_MENU), shift = held(VK_SHIFT);
   for (AppItem* item : g_bound) {
-    if (item->accel.vk != vk || item->accel.ctrl != ctrl || item->accel.alt != alt ||
-        item->accel.shift != shift)
+    // Plus is the +/= key with or without Shift, and the keypad +.
+    bool plus = item->accel.key == "plus";
+    bool key_ok = item->accel.vk == vk || (plus && vk == VK_ADD);
+    bool shift_ok = item->accel.shift == shift || (plus && vk == VK_OEM_PLUS);
+    if (!key_ok || !shift_ok || item->accel.ctrl != ctrl || item->accel.alt != alt)
       continue;
     if (run)
       PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(item->command, 1), 0);
