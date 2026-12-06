@@ -36,7 +36,7 @@ fn prepare_in(apps: &Path, particle: &Particle, host: &Path) -> Result<PathBuf, 
     let exe = macos.join(exe_name);
     write_if_changed(&exe, &host_bytes, true)?;
     let contents = bundle.join("Contents");
-    write_if_changed(&contents.join("Info.plist"), info_plist(particle, &exe_name.to_string_lossy()).as_bytes(), false)?;
+    write_if_changed(&contents.join("Info.plist"), info_plist(particle, &exe_name.to_string_lossy(), false).as_bytes(), false)?;
     write_if_changed(&contents.join("PkgInfo"), b"APPL????", false)?;
     Ok(exe)
 }
@@ -63,7 +63,7 @@ fn write_if_changed(path: &Path, bytes: &[u8], executable: bool) -> Result<(), S
 
 /// The bundle's file name: the particle's name without characters that a
 /// file name or Finder cannot show, or its ID when nothing is left.
-fn bundle_name(particle: &Particle) -> String {
+pub fn bundle_name(particle: &Particle) -> String {
     let name: String = particle.name.chars().map(|c| if c == '/' || c == ':' || c.is_control() { '-' } else { c }).collect();
     let name = name.trim().trim_start_matches('.');
     if name.is_empty() { particle.id.clone() } else { name.to_owned() }
@@ -73,7 +73,10 @@ fn xml(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn info_plist(particle: &Particle, exe: &str) -> String {
+/// The Info.plist of a particle's bundle. A `ui_element` bundle gets no Dock
+/// tile or menu bar of its own: `neutron build`'s .app, whose launcher starts
+/// the host from the runtime bundle above, which has them.
+pub fn info_plist(particle: &Particle, exe: &str, ui_element: bool) -> String {
     let entries = [
         ("CFBundleExecutable", xml(exe)),
         ("CFBundleIdentifier", xml(&particle.id)),
@@ -92,7 +95,11 @@ fn info_plist(particle: &Particle, exe: &str) -> String {
     for (key, value) in entries {
         out += &format!("\t<key>{key}</key>\n\t<string>{value}</string>\n");
     }
-    out += "\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n";
+    out += "\t<key>NSHighResolutionCapable</key>\n\t<true/>\n";
+    if ui_element {
+        out += "\t<key>LSUIElement</key>\n\t<true/>\n";
+    }
+    out += "</dict>\n</plist>\n";
     out
 }
 

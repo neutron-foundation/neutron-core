@@ -1,21 +1,246 @@
-//! `neutron build`: packages a particle for installation.
+//! `neutron build`: packages a particle for installation. Cores are never
+//! bundled; they come from the core store.
 //!
-//! Linux: a `.deb` that installs the particle under
-//! `/usr/lib/neutron/particles/<id>` with a desktop entry, and depends on the
-//! `neutron` package, so installing the app installs Neutron if it is
-//! missing. Cores are not bundled; they come from the core store.
+//! - Linux: a `.deb` that installs the particle under
+//!   `/usr/lib/neutron/particles/<id>` with a desktop entry, and depends on
+//!   the `neutron` package, so installing the app installs Neutron.
+//! - macOS: `<name>.app` with the particle in `Contents/Resources/particle`
+//!   and a copy of the `neutron` launcher as its executable, which runs the
+//!   particle beside it (see `bundled_particle` in main.rs); on a Mac, also
+//!   signed with `--sign` and wrapped in a `.dmg`.
+//! - Windows: an NSIS installer (`makensis`) that installs `<name>.exe`, a
+//!   copy of the launcher made a GUI program, and the particle beside it for
+//!   the current user, with a Start menu shortcut and an uninstaller.
+//!
+//! The launcher copy is the running `neutron` unless `--launcher` names one
+//! built for the target, which lets one machine package for another.
 
+use neutron_launcher::mac_bundle;
 use neutron_launcher::particle::Particle;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn build(particle_dir: &Path, out: &Path) -> Result<PathBuf, String> {
-    let particle = Particle::load(particle_dir)?;
-    if !cfg!(target_os = "linux") {
-        return Err("neutron build currently produces Linux .deb packages only".into());
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Linux,
+    Macos,
+    Windows,
+}
+
+impl Target {
+    pub fn host() -> Target {
+        if cfg!(target_os = "macos") {
+            Target::Macos
+        } else if cfg!(windows) {
+            Target::Windows
+        } else {
+            Target::Linux
+        }
     }
-    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    pub fn parse(s: &str) -> Result<Target, String> {
+        match s {
+            "linux" => Ok(Target::Linux),
+            "macos" => Ok(Target::Macos),
+            "windows" => Ok(Target::Windows),
+            _ => Err(format!("unknown target {s}; use linux, macos, or windows")),
+        }
+    }
+}
+
+pub struct Options {
+    pub out: PathBuf,
+    pub target: Target,
+    /// The launcher to copy into the package; default the running neutron.
+    pub launcher: Option<PathBuf>,
+    /// macOS: the codesign identity.
+    pub sign: Option<String>,
+}
+
+pub fn build(particle_dir: &Path, options: &Options) -> Result<PathBuf, String> {
+    let particle = Particle::load(particle_dir)?;
+    fs::create_dir_all(&options.out).map_err(|e| e.to_string())?;
+    if options.target != Target::host() && options.launcher.is_none() && options.target != Target::Linux {
+        return Err("packaging for another OS needs --launcher <neutron executable built for it>".into());
+    }
+    let launcher = match &options.launcher {
+        Some(l) => l.clone(),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
+    match options.target {
+        Target::Linux => build_deb(&particle, particle_dir, &options.out),
+        Target::Macos => {
+            let app = build_app(&particle, particle_dir, &options.out, &launcher)?;
+            if Target::host() != Target::Macos {
+                eprintln!("neutron: signing and the .dmg need a Mac; made {} only", app.display());
+                return Ok(app);
+            }
+            if let Some(identity) = &options.sign {
+                let mut codesign = Command::new("codesign");
+                codesign.args(["--force", "--options", "runtime", "--sign", identity]);
+                // Notarization needs a secure timestamp; an ad-hoc signature ("-") cannot have one.
+                if identity != "-" {
+                    codesign.arg("--timestamp");
+                }
+                run(codesign.arg(&app))?;
+            }
+            build_dmg(&particle, &app, &options.out)
+        }
+        Target::Windows => build_windows(&particle, particle_dir, &options.out, &launcher),
+    }
+}
+
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let status = cmd.status().map_err(|e| format!("{name}: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{name} failed")) }
+}
+
+fn fresh_dir(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+// ---- macOS ------------------------------------------------------------------
+
+/// `<out>/<name>.app`. It has no Dock tile of its own (LSUIElement): the
+/// launcher starts the host from the particle's runtime bundle, which has.
+fn build_app(particle: &Particle, particle_dir: &Path, out: &Path, launcher: &Path) -> Result<PathBuf, String> {
+    let name = mac_bundle::bundle_name(particle);
+    let app = out.join(format!("{name}.app"));
+    fresh_dir(&app)?;
+    let contents = app.join("Contents");
+    let exe = contents.join("MacOS").join(&name);
+    fs::create_dir_all(exe.parent().unwrap()).map_err(|e| e.to_string())?;
+    fs::copy(launcher, &exe).map_err(|e| format!("{}: {e}", launcher.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    copy_particle(particle_dir, &contents.join("Resources").join("particle"))?;
+    fs::write(contents.join("Info.plist"), mac_bundle::info_plist(particle, &name, true)).map_err(|e| e.to_string())?;
+    fs::write(contents.join("PkgInfo"), b"APPL????").map_err(|e| e.to_string())?;
+    Ok(app)
+}
+
+/// A compressed disk image with the app and a link to /Applications, to drag
+/// it onto.
+fn build_dmg(particle: &Particle, app: &Path, out: &Path) -> Result<PathBuf, String> {
+    let name = mac_bundle::bundle_name(particle);
+    let stage = out.join(format!(".{name}.dmg-stage"));
+    fresh_dir(&stage)?;
+    run(Command::new("ditto").arg(app).arg(stage.join(app.file_name().unwrap())))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/Applications", stage.join("Applications")).map_err(|e| e.to_string())?;
+    let dmg = out.join(format!("{name}-{}.dmg", particle.version));
+    let made = run(Command::new("hdiutil").args(["create", "-quiet", "-ov", "-format", "UDZO", "-volname", &name, "-srcfolder"]).arg(&stage).arg(&dmg));
+    fs::remove_dir_all(&stage).ok();
+    made.map(|()| dmg)
+}
+
+// ---- Windows ----------------------------------------------------------------
+
+/// A file name Windows accepts, from the particle's name, or its ID.
+fn windows_name(particle: &Particle) -> String {
+    let name: String = particle.name.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '-' } else { c }).collect();
+    let name = name.trim().trim_end_matches('.');
+    if name.is_empty() { particle.id.clone() } else { name.to_owned() }
+}
+
+/// The NSIS form of a string inside double quotes.
+fn nsis(s: &str) -> String {
+    s.replace('$', "$$").replace('"', "$\\\"").replace(['\r', '\n'], " ")
+}
+
+/// Marks a Windows executable as a GUI program, as `editbin /subsystem:windows`
+/// does, so starting it opens no console window. False if it is not a PE.
+fn make_gui_program(exe: &mut [u8]) -> bool {
+    let Some(pe) = exe.get(0x3c..0x40).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
+    // The subsystem is 68 bytes into the optional header, which follows the
+    // 4-byte signature and the 20-byte file header, in PE32 and PE32+ alike.
+    let at = pe + 4 + 20 + 68;
+    if exe.len() < at + 2 || &exe[..2] != b"MZ" || exe.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return false;
+    }
+    exe[at..at + 2].copy_from_slice(&2u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_GUI
+    true
+}
+
+fn build_windows(particle: &Particle, particle_dir: &Path, out: &Path, launcher: &Path) -> Result<PathBuf, String> {
+    let name = windows_name(particle);
+    let stage = out.join(format!(".{name}.windows-stage"));
+    fresh_dir(&stage)?;
+    let mut exe = fs::read(launcher).map_err(|e| format!("{}: {e}", launcher.display()))?;
+    if !make_gui_program(&mut exe) {
+        return Err(format!("{} is not a Windows executable", launcher.display()));
+    }
+    fs::write(stage.join(format!("{name}.exe")), exe).map_err(|e| e.to_string())?;
+    copy_particle(particle_dir, &stage.join("particle"))?;
+    let setup = out.join(format!("{name}-{}-setup.exe", particle.version));
+    let script = stage.join("installer.nsi");
+    fs::write(&script, nsis_script(particle, &name, &stage, &setup)).map_err(|e| e.to_string())?;
+    let made = run(Command::new("makensis").args(["-V2", "-INPUTCHARSET", "UTF8"]).arg(&script))
+        .map_err(|e| format!("{e} (the Windows installer needs NSIS: https://nsis.sourceforge.io)"));
+    fs::remove_dir_all(&stage).ok();
+    made.map(|()| setup)
+}
+
+/// A per-user installer, which needs no administrator rights: the app in
+/// %LOCALAPPDATA%\Programs\<name>, a Start menu shortcut, and an entry in
+/// Apps & features that runs the uninstaller.
+fn nsis_script(particle: &Particle, name: &str, stage: &Path, setup: &Path) -> String {
+    let path = |p: &Path| nsis(&std::path::absolute(p).unwrap_or(p.to_path_buf()).to_string_lossy());
+    let key = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}", nsis(&particle.id));
+    format!(
+        r#"Unicode true
+RequestExecutionLevel user
+Name "{display}"
+OutFile "{setup}"
+InstallDir "$LOCALAPPDATA\Programs\{name}"
+SetCompressor /SOLID lzma
+Page directory
+Page instfiles
+UninstPage uninstConfirm
+UninstPage instfiles
+
+Section
+  SetOutPath "$INSTDIR"
+  File "{stage}\{name}.exe"
+  File /r "{stage}\particle"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$SMPROGRAMS\{name}.lnk" "$INSTDIR\{name}.exe"
+  WriteRegStr HKCU "{key}" "DisplayName" "{display}"
+  WriteRegStr HKCU "{key}" "DisplayVersion" "{version}"
+  WriteRegStr HKCU "{key}" "DisplayIcon" "$INSTDIR\{name}.exe"
+  WriteRegStr HKCU "{key}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "{key}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "{key}" "NoModify" 1
+  WriteRegDWORD HKCU "{key}" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  Delete "$SMPROGRAMS\{name}.lnk"
+  RMDir /r "$INSTDIR\particle"
+  Delete "$INSTDIR\{name}.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "{key}"
+SectionEnd
+"#,
+        display = nsis(&particle.name),
+        name = nsis(name),
+        version = nsis(&particle.version),
+        setup = path(setup),
+        stage = path(stage),
+    )
+}
+
+// ---- Linux ------------------------------------------------------------------
+
+fn build_deb(particle: &Particle, particle_dir: &Path, out: &Path) -> Result<PathBuf, String> {
     let version = deb_version(&particle.version)?;
     let package = particle.id.to_ascii_lowercase().replace('_', "-");
     let arch = match std::env::consts::ARCH {
@@ -57,17 +282,9 @@ pub fn build(particle_dir: &Path, out: &Path) -> Result<PathBuf, String> {
     .map_err(|e| e.to_string())?;
 
     let deb = out.join(format!("{package}_{version}_{arch}.deb"));
-    let status = Command::new("dpkg-deb")
-        .args(["--root-owner-group", "--build"])
-        .arg(&stage)
-        .arg(&deb)
-        .status()
-        .map_err(|e| format!("dpkg-deb: {e}"))?;
+    let made = run(Command::new("dpkg-deb").args(["--root-owner-group", "--build"]).arg(&stage).arg(&deb));
     fs::remove_dir_all(&stage).ok();
-    if !status.success() {
-        return Err("dpkg-deb failed".into());
-    }
-    Ok(deb)
+    made.map(|()| deb)
 }
 
 /// Debian versions must start with a digit and avoid most punctuation.
