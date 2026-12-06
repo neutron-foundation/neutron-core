@@ -182,6 +182,43 @@ mod imp {
     /// Set when the user closes the window; one window per process.
     static CLOSED: AtomicBool = AtomicBool::new(false);
 
+    /// The open window's controls and what they show, for refresh().
+    struct Ui {
+        progress: *const Progress,
+        label: HWND,
+        bar: HWND,
+        shown: String,
+    }
+
+    thread_local! {
+        static UI: std::cell::RefCell<Option<Ui>> = const { std::cell::RefCell::new(None) };
+    }
+
+    const REFRESH_TIMER: usize = 1;
+
+    /// Brings the bar and label up to date. Called from the loop in show()
+    /// and on a timer, which keeps firing while Windows runs its own loop
+    /// to move the window, when show()'s loop does not run.
+    fn refresh() {
+        UI.with_borrow_mut(|ui| {
+            let Some(ui) = ui else { return };
+            // SAFETY: show() sets the pointer to a Progress it borrows and
+            // clears it before returning; the handles are its windows.
+            unsafe {
+                let progress = &*ui.progress;
+                if CLOSED.load(Ordering::SeqCst) {
+                    progress.cancel();
+                }
+                SendMessageW(ui.bar, PBM_SETPOS, (progress.fraction() * 1000.0) as WPARAM, 0);
+                let text = progress.text();
+                if text != ui.shown {
+                    SetWindowTextW(ui.label, wide(&text).as_ptr());
+                    ui.shown = text;
+                }
+            }
+        });
+    }
+
     pub fn available() -> bool {
         true
     }
@@ -194,6 +231,10 @@ mod imp {
         if msg == WM_CLOSE {
             // Closing cancels; the window goes away once the work stops.
             CLOSED.store(true, Ordering::SeqCst);
+            return 0;
+        }
+        if msg == WM_TIMER && wparam == REFRESH_TIMER {
+            refresh();
             return 0;
         }
         if msg == WM_CTLCOLORSTATIC {
@@ -246,24 +287,19 @@ mod imp {
             SendMessageW(label, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as WPARAM, 1);
             SendMessageW(bar, PBM_SETRANGE32, 0, 1000);
             SetForegroundWindow(window);
-            let mut shown = String::new();
+            UI.set(Some(Ui { progress, label, bar, shown: String::new() }));
+            SetTimer(window, REFRESH_TIMER, 100, None);
             while !finished() {
                 let mut msg: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                if CLOSED.load(Ordering::SeqCst) {
-                    progress.cancel();
-                }
-                SendMessageW(bar, PBM_SETPOS, (progress.fraction() * 1000.0) as WPARAM, 0);
-                let text = progress.text();
-                if text != shown {
-                    SetWindowTextW(label, wide(&text).as_ptr());
-                    shown = text;
-                }
+                refresh();
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            KillTimer(window, REFRESH_TIMER);
+            UI.set(None);
             DestroyWindow(window);
         }
     }
