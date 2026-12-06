@@ -45,7 +45,11 @@ jobs:
           # must try it (bootstrap.rs) and report the failure.
           channel="--update-url https://releases.invalid/neutron --update-key fd14655fe31e400e470898afb720538e72c404bd460136767fa7e2c2e12d4c52"
           first_run() {
-            out=$(NEUTRON_CORES="$RUNNER_TEMP/no-cores" "$@" 2>&1) && exit 1
+            # A hang (such as a blocking dialog) fails after a minute; the
+            # alarm survives exec on macOS and Linux.
+            limit=(perl -e 'alarm 60; exec @ARGV')
+            [ "$RUNNER_OS" = Windows ] && limit=()
+            out=$(NEUTRON_CORES="$RUNNER_TEMP/no-cores" "${limit[@]}" "$@" 2>&1) && exit 1
             echo "$out"
             echo "$out" | grep -q "release channel stable"
           }

@@ -41,7 +41,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("neutron: {e}");
             if let Some(p) = bundled {
-                neutron_launcher::notify_user(&p.name, &format!("{} could not start", p.name), &e);
+                neutron_launcher::notify_user(&p, &format!("{} could not start", p.name), &e);
             }
             ExitCode::from(1)
         }
