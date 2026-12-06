@@ -424,3 +424,112 @@ fn app_channels_touch_only_their_own_cores() {
     let list: Vec<String> = serde_json::from_slice(&fs::read(env.dir.join("cores/revoked.json")).unwrap()).unwrap();
     assert_eq!(list, ["chromium-156.0.2.1"]);
 }
+
+/// A packaged particle updates itself from its package's channel: `neutron
+/// update` installs a newer version per user, the package's start runs it,
+/// and an uninstalled package's updates go.
+#[test]
+fn packaged_particle_updates_from_its_channel() {
+    let env = Env::new();
+    let id = "dev.neutron.test.self-update";
+    let particle_json = |version: &str| json!({ "id": id, "name": "Self Update", "version": version, "engine": { "chromium": "^156" } }).to_string();
+    let package = env.dir.join("package");
+    fs::create_dir_all(package.join("app")).unwrap();
+    fs::write(package.join("particle.json"), particle_json("1.0.0")).unwrap();
+    let channel = json!({ "url": file_url(&env.dir.join("server")), "keys": [env.key.public().to_hex()], "channel": "stable" });
+    fs::write(package.join(".neutron-channel.json"), channel.to_string()).unwrap();
+
+    // Publishes particle `version` (an archive whose particle.json says
+    // `says`) and core 156.0.1.1.
+    let publish = |serial: u64, version: &str, says: &str| {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let pj = particle_json(says);
+        for (name, data) in [("particle.json", pj.as_bytes()), ("app/index.html", version.as_bytes()), (".neutron-channel.json", b"{}".as_slice())] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tar.append_data(&mut h, name, data).unwrap();
+        }
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        let path = env.dir.join("server").join(format!("p-{version}.tar.gz"));
+        fs::write(&path, &bytes).unwrap();
+        let now = unix_now();
+        let m = json!({ "format": 1, "channel": "stable", "serial": serial, "issued": now - 60, "expires": now + 86_400,
+            "cores": [env.core_release("156.0.1.1", false)],
+            "particles": [{ "id": id, "version": version, "url": file_url(&path), "sha256": hex::encode(Sha256::digest(&bytes)), "size": bytes.len() }] });
+        let bytes = serde_json::to_vec(&m).unwrap();
+        fs::write(env.dir.join("server/stable.json"), &bytes).unwrap();
+        fs::write(env.dir.join("server/stable.json.sig"), sign_manifest(&bytes, &[&env.key])).unwrap();
+    };
+    let neutron = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_neutron"))
+            .args(args)
+            .env("NEUTRON_CORES", env.dir.join("cores"))
+            .env("NEUTRON_DATA", env.dir.join("data"))
+            .env_remove("NEUTRON_UPDATE_URL")
+            .env("NEUTRON_UPDATE_ALLOW_FILE", "1")
+            .output()
+            .unwrap()
+    };
+    let start = || neutron(&["run", package.to_str().unwrap(), "--install-cores"]);
+    let versions = env.dir.join("data/particles").join(id).join("versions");
+    let listed = || {
+        let mut v: Vec<String> = fs::read_dir(&versions).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+
+    // The first start installs the core and registers the particle.
+    publish(1, "1.0.0", "1.0.0");
+    let out = start();
+    assert!(!text(&out).contains("an update of"), "{}", text(&out));
+    assert!(env.dir.join("data/particles").join(id).join("update-source.json").is_file(), "{}", text(&out));
+
+    // An archive that claims another version installs nothing.
+    publish(2, "1.1.0", "1.2.0");
+    let out = neutron(&["update"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(listed().is_empty(), "{:?}", listed());
+
+    publish(3, "1.1.0", "1.1.0");
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains(&format!("install particle {id} 1.1.0")), "{}", text(&out));
+    assert_eq!(listed(), ["1.1.0"]);
+    // It carries the package's channel, not the archive's file.
+    let copied: Value = serde_json::from_slice(&fs::read(versions.join("1.1.0/.neutron-channel.json")).unwrap()).unwrap();
+    assert_eq!(copied["url"], channel["url"]);
+    let out = start();
+    assert!(text(&out).contains("running Self Update 1.1.0, an update of the packaged 1.0.0"), "{}", text(&out));
+
+    // An older release is not installed; a newer one replaces 1.1.0.
+    publish(4, "0.9.0", "0.9.0");
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(listed(), ["1.1.0"]);
+    publish(5, "1.2.0", "1.2.0");
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(listed(), ["1.2.0"]);
+
+    // A package as new as the update runs itself, and the update goes.
+    fs::write(package.join("particle.json"), particle_json("1.2.0")).unwrap();
+    let out = start();
+    assert!(!text(&out).contains("an update of"), "{}", text(&out));
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(listed().is_empty(), "{:?}", listed());
+
+    // Uninstalling the package removes its updates and registration.
+    // (A start records the package's version again.)
+    fs::write(package.join("particle.json"), particle_json("1.0.0")).unwrap();
+    start();
+    let out = neutron(&["update"]);
+    assert_eq!(listed(), ["1.2.0"], "{}", text(&out));
+    fs::remove_dir_all(&package).unwrap();
+    let out = neutron(&["update"]);
+    assert!(text(&out).contains(&format!("removed the updates of {id}")), "{}", text(&out));
+    assert!(!versions.exists() || listed().is_empty());
+    assert!(!env.dir.join("data/particles").join(id).join("update-source.json").exists());
+}

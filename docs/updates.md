@@ -205,12 +205,25 @@ A package's channel speaks only for the cores it installed, because the package 
 
 Cores go to the per-user store, so installing needs no administrator rights, and every later particle on the machine shares them. Any failure stops the start; an app started from a package shows it as a notification, since it has no terminal.
 
+## Particle updates
+
+A packaged particle (an AppImage, an MSIX package, a signed `.app`, a `.deb`) cannot be changed where it is installed, so newer versions come from the package's own channel, the one in its `.neutron-channel.json`, and go into the per-user data directory:
+
+- `<data>/particles/<id>/update-source.json`: written by every start of the package (`neutron run --install-cores`). It holds the channel (`url`, `keys`, `channel`), `packaged` (the AppImage file, the MSIX app's execution alias, or else the particle directory), and the packaged `version`.
+- `<data>/particles/<id>/versions/<version>/`: installed updates. Dot names are partial installs or versions being removed.
+
+`neutron update` (and so the schedule, which a packaged start sets up once a particle is registered) fetches each registered particle's channel, as it does for app channels' cores (step 4 above), and when the manifest's `particles[]` lists the particle with a semantic version newer than both the packaged version and the newest installed update from that channel, installs it: download and verify as for cores, extract beside `versions/`, check that `particle.json` has the release's `id` and `version` and loads as a particle, replace the archive's `.neutron-channel.json` with the package's, then rename it into place. Only the newest update stays; older ones, ones the package has caught up with, and ones from another channel are removed. A version in use is kept and retried next time. When `packaged` no longer exists, the app was uninstalled: its updates and registration are removed.
+
+A packaged start runs the newest installed update that is newer than the package and carries the package's channel file, holding a shared lock on its `particle.json` (`lease_particle`) while it runs; removal (`remove_particle_version`) takes the exclusive lock without waiting and fails with *resource busy* while any lease exists. An update that does not load, or whose `particle.json` names another ID or version, is skipped, and the next older one or the package runs. Since an update carries the package's channel file, the cores it needs are installed on its first start as the package's would be.
+
+A particle's version must be a semantic version for updates; otherwise it is never updated. A downgrade cannot be published: a release only installs when it is newer, so to pull a bad version, publish a higher one.
+
 ## Known gaps
 
 - On macOS, reinstalling the schedule (`launchctl bootout`) stops a run in progress; the next run finishes the work.
 
 - Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
-- Particle installs keep no rollback copy, and refuse nothing older than the installed version.
+- Particle updates keep no rollback copy: a bad version is fixed by publishing a newer one. The package itself is always the fallback once its updates are removed.
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
 - There is no official release server or signing key; `neutron update` takes both from the environment, packages from `neutron build --update-url`. The user's channel is scheduled only once they run `neutron schedule install` with it set; packaged apps schedule only their own channels.
 - A package's channel can add cores to the per-user store, and the user's other particles may then run them. A package's own code can already write there as the user, so this grants nothing new, but it is why per-machine cores come first in the search order.

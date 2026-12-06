@@ -51,7 +51,7 @@ struct Channel {
 
 impl Channel {
     fn package_source(&self) -> PackageSource {
-        PackageSource::new(self.source.url.clone(), self.source.keys.iter().map(|k| k.to_hex()), self.name.clone())
+        package_source(&self.source, &self.name)
     }
 }
 
@@ -59,8 +59,16 @@ fn channel_for(particle_dir: &Path, package: bool) -> Result<Option<Channel>, St
     if crate::update::env_url().is_some() {
         return Ok(Some(Channel { source: Source::from_env()?, name: "stable".into(), trusted: true }));
     }
+    if !package {
+        return Ok(None);
+    }
+    Ok(package_channel(particle_dir)?.map(|(source, name)| Channel { source, name, trusted: false }))
+}
+
+/// The channel in a packaged particle's [`CHANNEL_FILE`], if it has one.
+pub fn package_channel(particle_dir: &Path) -> Result<Option<(Source, String)>, String> {
     let path = particle_dir.join(CHANNEL_FILE);
-    if !package || !path.is_file() {
+    if !path.is_file() {
         return Ok(None);
     }
     neutron_update::allow_file_urls(std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1"));
@@ -74,7 +82,12 @@ fn channel_for(particle_dir: &Path, package: bool) -> Result<Option<Channel>, St
         return Err(bad(format!("bad channel name {name:?}")));
     }
     let source = Source::new(url.into(), keys, &path.display().to_string())?;
-    Ok(Some(Channel { source, name: name.into(), trusted: false }))
+    Ok(Some((source, name.into())))
+}
+
+/// The [`PackageSource`] of a channel file's contents.
+pub fn package_source(source: &Source, name: &str) -> PackageSource {
+    PackageSource::new(source.url.clone(), source.keys.iter().map(|k| k.to_hex()), name.to_owned())
 }
 
 /// Installs the cores the particle needs and lacks. Without a channel, or

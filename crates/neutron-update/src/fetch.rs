@@ -331,19 +331,24 @@ pub fn install_core_with(
     Ok(installed)
 }
 
-/// Downloads, verifies, and installs a particle release as the directory
-/// `dest` (for example `<apps>/<id>`), replacing it if present. The archive
-/// root must hold a `particle.json` whose `id` matches the release. The new
-/// version is extracted next to `dest` and renamed into place.
-pub fn install_particle(release: &ParticleRelease, dest: &Path, work_dir: &Path) -> Result<()> {
+/// Downloads, verifies, and installs a particle release as the new
+/// directory `dest` (for example `<data>/particles/<id>/versions/<version>`),
+/// which must not exist. The archive root must hold a `particle.json` whose
+/// `id` and `version` match the release. `prepare` runs on the extracted
+/// tree before it is renamed into place, so nothing sees `dest` unfinished.
+pub fn install_particle(release: &ParticleRelease, dest: &Path, work_dir: &Path, prepare: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     if !crate::usage::valid_id(&release.id) {
         return Err(Error::InvalidParticleId(release.id.clone()));
+    }
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(Error::Io(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", dest.display()))));
     }
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let work = private_work_dir(work_dir)?;
     let file = download_verified(&release.archive, work.path())?;
-    // Staging lives beside `dest` so the final rename stays on one filesystem.
+    // Staging lives beside `dest` so the final rename stays on one
+    // filesystem; its dot name keeps listings from seeing it.
     let staging = tempfile::Builder::new().prefix(".neutron-particle-").tempdir_in(parent)?;
     let new = staging.path().join("new");
     extract_file(file.as_file(), &new)?;
@@ -358,14 +363,8 @@ pub fn install_particle(release: &ParticleRelease, dest: &Path, work_dir: &Path)
     if manifest.get("version").and_then(|v| v.as_str()) != Some(release.version.as_str()) {
         return Err(Error::ContentMismatch(format!("particle.json version is not {:?}", release.version)));
     }
-    if fs::symlink_metadata(dest).is_ok() {
-        fs::rename(dest, staging.path().join("old"))?;
-    }
-    if let Err(e) = fs::rename(&new, dest) {
-        // Put the old version back.
-        let _ = fs::rename(staging.path().join("old"), dest);
-        return Err(e.into());
-    }
+    prepare(&new)?;
+    fs::rename(&new, dest)?;
     Ok(())
 }
 
@@ -621,25 +620,33 @@ mod tests {
     }
 
     #[test]
-    fn installs_and_replaces_a_particle() {
+    fn installs_a_particle_version() {
         let tmp = tempdir();
-        let dest = tmp.join("apps").join("com.example.chat");
+        let versions = tmp.join("versions");
         let work = tmp.join("work");
         let make = |version: &str, id: &str| {
             let json = format!(r#"{{"id":"{id}","version":"{version}"}}"#);
             let bytes = tar_gz(&[E::File("particle.json", json.as_bytes(), 0o644), E::File("app/index.html", version.as_bytes(), 0o644)]);
             ParticleRelease { id: "com.example.chat".into(), version: version.into(), archive: archive_for(&tmp, &format!("p-{version}.tar.gz"), &bytes) }
         };
-        install_particle(&make("1.0.0", "com.example.chat"), &dest, &work).unwrap();
-        install_particle(&make("1.1.0", "com.example.chat"), &dest, &work).unwrap();
-        assert_eq!(fs::read_to_string(dest.join("app/index.html")).unwrap(), "1.1.0");
+        let ok = |_: &Path| Ok(());
+        install_particle(&make("1.0.0", "com.example.chat"), &versions.join("1.0.0"), &work, |dir| {
+            fs::write(dir.join("marker"), "prepared")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(versions.join("1.0.0/marker")).unwrap(), "prepared");
+        // An existing version is never replaced.
+        assert!(matches!(install_particle(&make("1.0.0", "com.example.chat"), &versions.join("1.0.0"), &work, ok), Err(Error::Io(_))));
         let wrong = make("2.0.0", "com.evil.chat");
-        assert!(matches!(install_particle(&wrong, &dest, &work), Err(Error::ContentMismatch(_))));
+        assert!(matches!(install_particle(&wrong, &versions.join("2.0.0"), &work, ok), Err(Error::ContentMismatch(_))));
         let mut relabeled = make("1.0.0", "com.example.chat");
         relabeled.version = "9.9.9".into();
-        assert!(matches!(install_particle(&relabeled, &dest, &work), Err(Error::ContentMismatch(_))));
-        assert_eq!(fs::read_to_string(dest.join("app/index.html")).unwrap(), "1.1.0");
-        assert_eq!(leftovers(&tmp.join("apps")), vec!["com.example.chat".to_string()]);
+        assert!(matches!(install_particle(&relabeled, &versions.join("9.9.9"), &work, ok), Err(Error::ContentMismatch(_))));
+        // A failing prepare leaves nothing.
+        let refused = install_particle(&make("1.1.0", "com.example.chat"), &versions.join("1.1.0"), &work, |_| Err(Error::ContentMismatch("no".into())));
+        assert!(matches!(refused, Err(Error::ContentMismatch(_))));
+        assert_eq!(leftovers(&versions), vec!["1.0.0".to_string()]);
         assert!(leftovers(&work).is_empty());
     }
 

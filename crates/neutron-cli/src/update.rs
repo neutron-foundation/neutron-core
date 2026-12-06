@@ -78,7 +78,7 @@ impl Source {
 /// everything succeeded and 1 when any step failed; every failure is
 /// printed and later steps still run.
 pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
-    let apps = !sources_in_use(&store.list()).is_empty();
+    let apps = !sources_in_use(&store.list()).is_empty() || !neutron_update::registered_particles(data_dir).is_empty();
     let env = env_url().is_some();
     // A scheduled run has none of the user's environment, so it uses the
     // channel `neutron schedule install` saved from it.
@@ -227,7 +227,8 @@ fn update_users_channel(store: &Store, data_dir: &Path, source: &Source, options
 }
 
 /// Updates the cores apps installed from their own channels, each from the
-/// channel that installed it and into the per-user store. A channel's
+/// channel that installed it and into the per-user store, and packaged
+/// particles from their packages' channels. A channel's
 /// manifest plans, revokes, rolls back, and collects garbage among only its
 /// own cores. Returns whether any step failed.
 fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
@@ -245,8 +246,16 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
         }
     };
     let platform = current_platform();
-    let mut failed = false;
-    for source in sources_in_use(&store.list()) {
+    // Packaged particles registered for updates, from their packages'
+    // channels (selfupdate.rs).
+    let (particles, mut failed) = crate::selfupdate::registered(data_dir, dry_run);
+    let mut sources = sources_in_use(&store.list());
+    for (_, r) in &particles {
+        if !sources.contains(&r.source) {
+            sources.push(r.source.clone());
+        }
+    }
+    for source in sources {
         let label = format!("app channel {} at {}", source.channel, source.url);
         // One writer at a time: first starts (bootstrap.rs) take this lock
         // too, so a core is not installed or taken over mid-plan.
@@ -274,6 +283,7 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
             }
         };
         println!("{label}: serial {}", manifest.serial);
+        failed |= crate::selfupdate::update(&source, &manifest, &particles, data_dir, &state.join("work"), dry_run);
         let own = |source: &PackageSource| -> Vec<InstalledCore> { store.list().into_iter().filter(|c| core_source(c).as_ref() == Some(source)).collect() };
         let cores = own(&source);
         for bad in insecure_installed(&manifest, &cores) {

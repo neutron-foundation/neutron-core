@@ -251,12 +251,14 @@ pub fn status() -> Result<String, String> {
 }
 
 /// On an app's start: schedules updates if the store holds cores from app
-/// channels and they are not scheduled with an executable that still
+/// channels or a packaged particle is registered for updates
+/// (selfupdate.rs), and they are not scheduled with an executable that still
 /// exists. Failures are printed, never fatal. Skipped with `NEUTRON_CORES`,
 /// a store the scheduled run would not see, and when `schedule.json` is
 /// damaged, which might hide a `schedule remove`.
 pub fn ensure(store: &Store) {
-    if check_default_store().is_err() || state_dir().is_none() || neutron_update::sources_in_use(&store.list()).is_empty() {
+    let apps = !neutron_update::sources_in_use(&store.list()).is_empty() || !neutron_update::registered_particles(&neutron_launcher::particle::data_dir()).is_empty();
+    if check_default_store().is_err() || state_dir().is_none() || !apps {
         return;
     }
     let scheduled = locked(|| {

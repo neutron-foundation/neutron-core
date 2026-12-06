@@ -21,6 +21,7 @@
 mod bootstrap;
 mod build;
 mod schedule;
+mod selfupdate;
 mod update;
 
 use neutron_launcher::{particle::Particle, resolve_core, resolve_runtime, run, Options};
@@ -86,6 +87,8 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     other => return Err(format!("unknown option {other}")),
                 }
             }
+            // A packaged app runs the newest update its channel installed.
+            let (particle, _particle_lease) = if install_cores { selfupdate::choose(particle) } else { (particle, None) };
             bootstrap::install_missing(&particle, &store, install_cores)?;
             if install_cores {
                 // A packaged app keeps the cores apps installed patched.
