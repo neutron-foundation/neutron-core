@@ -497,6 +497,7 @@ struct MenuCommand {
   std::string id;
   bool checkbox = false;
   bool checked = false;
+  bool enabled = true;  // the item and every submenu above it
 };
 
 class PopupMenu : public CefMenuModelDelegate {
@@ -505,7 +506,7 @@ class PopupMenu : public CefMenuModelDelegate {
 
   // Fills |model| from a menu array; false with |error| set on bad input.
   bool Build(CefRefPtr<CefMenuModel> model, CefRefPtr<CefListValue> items, int depth,
-             std::string& error) {
+             std::string& error, const std::string& path = "", bool parent_enabled = true) {
     if (depth > 4) {
       error = "menus nest at most 4 deep";
       return false;
@@ -532,6 +533,7 @@ class PopupMenu : public CefMenuModelDelegate {
       std::string label = item->GetString("label").ToString();
       bool enabled = item->GetType("enabled") != VTYPE_BOOL || item->GetBool("enabled");
       int command = MENU_ID_USER_FIRST + static_cast<int>(commands_.size());
+      std::string item_path = path + (path.empty() ? "" : ",") + std::to_string(i);
       if (item->HasKey("submenu")) {
         if (item->GetType("submenu") != VTYPE_LIST) {
           error = "submenu must be an array";
@@ -540,7 +542,7 @@ class PopupMenu : public CefMenuModelDelegate {
         commands_.push_back({});
         CefRefPtr<CefMenuModel> sub = model->AddSubMenu(command, label);
         model->SetEnabled(command, enabled);
-        if (!Build(sub, item->GetList("submenu"), depth + 1, error))
+        if (!Build(sub, item->GetList("submenu"), depth + 1, error, item_path, parent_enabled && enabled))
           return false;
         continue;
       }
@@ -549,6 +551,8 @@ class PopupMenu : public CefMenuModelDelegate {
         return false;
       }
       MenuCommand c{item->GetString("id").ToString()};
+      c.enabled = parent_enabled && enabled;
+      paths_[item_path] = command;
       if (type == "checkbox") {
         c.checkbox = true;
         c.checked = item->GetType("checked") == VTYPE_BOOL && item->GetBool("checked");
@@ -584,6 +588,19 @@ class PopupMenu : public CefMenuModelDelegate {
     CefPostDelayedTask(TID_UI, CefCreateClosureTask(base::BindOnce([](CefRefPtr<PopupMenu> m) { m->Finish(NewDict()); }, self)), 100);
   }
 
+  // test.choosePopup: chooses the item at |path| as a click would; false when
+  // there is none. A disabled item chooses nothing.
+  bool Choose(const std::string& path) {
+    auto it = paths_.find(path);
+    if (it == paths_.end())
+      return false;
+    if (commands_[it->second - MENU_ID_USER_FIRST].enabled)
+      ExecuteCommand(nullptr, it->second, EVENTFLAG_NONE);
+    return true;
+  }
+
+  int window_id = 0;
+
   // Answers the request once.
   void Finish(Dict result) {
     if (done_)
@@ -598,6 +615,7 @@ class PopupMenu : public CefMenuModelDelegate {
   bool done_ = false;
   int count_ = 0;
   std::vector<MenuCommand> commands_;  // index = command - MENU_ID_USER_FIRST
+  std::map<std::string, int> paths_;   // "i,j,..." in the request's items -> command
   void ReleaseGlobal();
   IMPLEMENT_REFCOUNTING(PopupMenu);
 };
@@ -1280,6 +1298,7 @@ void HandleRequest(int id, const std::string& method, Dict p) {
       entry.window->CancelMenu();
     }
     g_popup = popup;
+    popup->window_id = p->GetInt("windowId");
     entry.window->ShowMenu(model, point, CEF_MENU_ANCHOR_TOPLEFT);
   } else if (method == "menu.setApplicationMenu") {
     std::string error;
@@ -1290,6 +1309,21 @@ void HandleRequest(int id, const std::string& method, Dict p) {
     } else {
       ch->Respond(id, nullptr);
     }
+  } else if (method == "test.choosePopup" && g_test_hooks) {
+    std::string path;
+    CefRefPtr<CefListValue> list = p->GetType("path") == VTYPE_LIST ? p->GetList("path") : nullptr;
+    for (size_t i = 0; list && i < list->GetSize(); ++i)
+      path += (i ? "," : "") + std::to_string(list->GetType(i) == VTYPE_INT ? list->GetInt(i) : -1);
+    CefRefPtr<PopupMenu> popup = g_popup;
+    if (!popup || !popup->Choose(path)) {
+      ch->Fail(id, "bad_params", "no open popup item at that path");
+      return;
+    }
+    // Closes the menu; MenuClosed answers "dismissed" if nothing was chosen.
+    WindowEntry& entry = g_windows[popup->window_id];
+    if (entry.window)
+      entry.window->CancelMenu();
+    ch->Respond(id, nullptr);
   } else if (method == "test.appMenu" && g_test_hooks) {
     Dict result = NewDict();
     result->SetList("menu", DescribeAppMenu(g_app_menu));

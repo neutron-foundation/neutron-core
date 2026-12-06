@@ -329,10 +329,14 @@ static void on_view_close(WebKitWebView *view, gpointer data) {
   gtk_window_destroy(((Window *)data)->window);
 }
 
+static void popup_close_for_window(gint64 id);
+
 static void on_window_destroy(GtkWidget *widget, gpointer data) {
   (void)widget;
   Window *w = data;
   gint64 id = w->id;
+  // Closing a window dismisses its popup, before the view goes.
+  popup_close_for_window(id);
   g_hash_table_remove(windows, &id);
   g_free(w);
   JsonObject *params = json_object_new();
@@ -997,6 +1001,225 @@ static void on_test_evaluate(GObject *source, GAsyncResult *result, gpointer dat
   g_object_unref(value);
 }
 
+// ---------------------------------------------------------------------------
+// menu.popup: a popover menu on the page, answered when it closes. One is
+// open at a time; a newer one, or closing its window, dismisses it.
+
+typedef struct {
+  char *id;
+  gboolean checkbox, checked;
+} PopupCommand;
+
+typedef struct {
+  gint64 request, window;
+  guint generation;
+  GtkWidget *popover;   // parented to the window's web view
+  GActionGroup *actions;  // its actions, held by the popover
+  GPtrArray *commands;  // PopupCommand*, by action number
+  GHashTable *paths;    // "i,j,..." (indexes into the request's items) -> action number + 1
+  gboolean done;
+} Popup;
+
+static Popup *popup;  // the open one, or NULL
+static guint popup_generation;
+
+static void popup_command_free(gpointer data) {
+  PopupCommand *c = data;
+  g_free(c->id);
+  g_free(c);
+}
+
+// Answers the request once: with the choice, or {} when dismissed.
+static void popup_finish(Popup *p, JsonObject *result) {
+  if (p->done) {
+    if (result)
+      json_object_unref(result);
+    return;
+  }
+  p->done = TRUE;
+  channel_respond(p->request, result);
+}
+
+// Dismisses (if still unanswered), closes, and frees the open popup.
+static void popup_close(void) {
+  Popup *p = popup;
+  if (!p)
+    return;
+  popup = NULL;
+  popup_finish(p, NULL);
+  if (p->popover) {
+    g_signal_handlers_disconnect_matched(p->popover, G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, p);
+    gtk_popover_popdown(GTK_POPOVER(p->popover));
+    gtk_widget_unparent(p->popover);
+  }
+  g_ptr_array_unref(p->commands);
+  g_hash_table_unref(p->paths);
+  g_free(p);
+}
+
+static void on_popup_action(GSimpleAction *action, GVariant *param, gpointer data) {
+  (void)param;
+  Popup *p = data;
+  guint n = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(action), "command"));
+  PopupCommand *c = g_ptr_array_index(p->commands, n);
+  JsonObject *result = json_object_new();
+  json_object_set_string_member(result, "id", c->id);
+  if (c->checkbox)
+    json_object_set_boolean_member(result, "checked", !c->checked);
+  popup_finish(p, result);
+}
+
+// The popover closes before its chosen action runs; answer "dismissed" only
+// if no action has come by then.
+static gboolean popup_closed_later(gpointer data) {
+  if (popup && popup->generation == GPOINTER_TO_UINT(data))
+    popup_close();
+  return G_SOURCE_REMOVE;
+}
+
+static void on_popup_closed(GtkPopover *popover, gpointer data) {
+  (void)popover;
+  g_timeout_add(100, popup_closed_later, GUINT_TO_POINTER(((Popup *)data)->generation));
+}
+
+// Builds |menu| from the request's items; FALSE with *error set on bad input.
+static gboolean build_popup(Popup *p, JsonArray *list, GMenu *menu, GSimpleActionGroup *group, const char *path,
+                            gboolean enabled, int depth, int *count, char **error) {
+  if (depth > 4) {
+    *error = g_strdup("menus nest at most 4 deep");
+    return FALSE;
+  }
+  GMenu *section = g_menu_new();
+  gboolean ok = TRUE;
+  for (guint i = 0; ok && i < json_array_get_length(list); i++) {
+    if (++*count > 256) {
+      *error = g_strdup("a menu has at most 256 items");
+      ok = FALSE;
+      break;
+    }
+    JsonNode *node = json_array_get_element(list, i);
+    if (!JSON_NODE_HOLDS_OBJECT(node)) {
+      *error = g_strdup("menu items must be objects");
+      ok = FALSE;
+      break;
+    }
+    JsonObject *o = json_node_get_object(node);
+    const char *type = json_object_get_string_member_with_default(o, "type", "normal");
+    if (!strcmp(type, "separator")) {
+      g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+      g_object_unref(section);
+      section = g_menu_new();
+      continue;
+    }
+    JsonNode *label = json_object_get_member(o, "label");
+    if (!label || json_node_get_value_type(label) != G_TYPE_STRING) {
+      *error = g_strdup("menu item without a label");
+      ok = FALSE;
+      break;
+    }
+    gboolean item_enabled = enabled && json_object_get_boolean_member_with_default(o, "enabled", TRUE);
+    char *item_path = *path ? g_strdup_printf("%s,%u", path, i) : g_strdup_printf("%u", i);
+    if (json_object_has_member(o, "submenu")) {
+      JsonNode *sub = json_object_get_member(o, "submenu");
+      if (!JSON_NODE_HOLDS_ARRAY(sub)) {
+        *error = g_strdup("submenu must be an array");
+        ok = FALSE;
+      } else {
+        GMenu *submenu = g_menu_new();
+        ok = build_popup(p, json_node_get_array(sub), submenu, group, item_path, item_enabled, depth + 1, count, error);
+        g_menu_append_submenu(section, json_node_get_string(label), G_MENU_MODEL(submenu));
+        g_object_unref(submenu);
+      }
+      g_free(item_path);
+      continue;
+    }
+    JsonNode *id = json_object_get_member(o, "id");
+    if (!id || json_node_get_value_type(id) != G_TYPE_STRING || !*json_node_get_string(id)) {
+      *error = g_strdup_printf("menu item \"%s\" needs an id", json_node_get_string(label));
+      ok = FALSE;
+    } else if (strcmp(type, "normal") && strcmp(type, "checkbox")) {
+      *error = g_strdup_printf("unknown menu item type \"%s\"", type);
+      ok = FALSE;
+    }
+    if (!ok) {
+      g_free(item_path);
+      break;
+    }
+    PopupCommand *c = g_new0(PopupCommand, 1);
+    c->id = g_strdup(json_node_get_string(id));
+    c->checkbox = !strcmp(type, "checkbox");
+    c->checked = json_object_get_boolean_member_with_default(o, "checked", FALSE);
+    guint n = p->commands->len;
+    g_ptr_array_add(p->commands, c);
+    g_hash_table_insert(p->paths, item_path, GUINT_TO_POINTER(n + 1));
+    char name[24], detailed[40];
+    g_snprintf(name, sizeof name, "c%u", n);
+    g_snprintf(detailed, sizeof detailed, "popup.%s", name);
+    GSimpleAction *action = c->checkbox ? g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(c->checked))
+                                        : g_simple_action_new(name, NULL);
+    g_object_set_data(G_OBJECT(action), "command", GUINT_TO_POINTER(n));
+    g_simple_action_set_enabled(action, item_enabled);
+    g_signal_connect(action, "activate", G_CALLBACK(on_popup_action), p);
+    g_action_map_add_action(G_ACTION_MAP(group), G_ACTION(action));
+    g_object_unref(action);
+    g_menu_append(section, json_node_get_string(label), detailed);
+  }
+  g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
+  g_object_unref(section);
+  return ok;
+}
+
+static void popup_close_for_window(gint64 id) {
+  if (popup && popup->window == id)
+    popup_close();
+}
+
+static void show_popup(gint64 id, Window *w, JsonObject *params) {
+  JsonNode *list = json_object_get_member(params, "menu");
+  if (!list || !JSON_NODE_HOLDS_ARRAY(list)) {
+    channel_fail(id, "bad_params", "menu must be an array");
+    return;
+  }
+  Popup *p = g_new0(Popup, 1);
+  p->request = id;
+  p->window = w->id;
+  p->generation = ++popup_generation;
+  p->commands = g_ptr_array_new_with_free_func(popup_command_free);
+  p->paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  GMenu *menu = g_menu_new();
+  GSimpleActionGroup *group = g_simple_action_group_new();
+  char *error = NULL;
+  int count = 0;
+  if (!build_popup(p, json_node_get_array(list), menu, group, "", TRUE, 1, &count, &error)) {
+    channel_fail(id, "bad_params", error);
+    g_free(error);
+    g_object_unref(menu);
+    g_object_unref(group);
+    g_ptr_array_unref(p->commands);
+    g_hash_table_unref(p->paths);
+    g_free(p);
+    return;
+  }
+  popup_close();  // a newer popup dismisses the open one
+  popup = p;
+  p->popover = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
+  g_object_unref(menu);
+  gtk_widget_insert_action_group(p->popover, "popup", G_ACTION_GROUP(group));
+  p->actions = G_ACTION_GROUP(group);
+  g_object_unref(group);
+  gtk_widget_set_parent(p->popover, GTK_WIDGET(w->view));
+  // x and y are in the page, in CSS pixels; the view's own pixels at zoom 1.
+  double zoom = webkit_web_view_get_zoom_level(w->view);
+  GdkRectangle at = {(int)(json_object_get_int_member_with_default(params, "x", 0) * zoom),
+                     (int)(json_object_get_int_member_with_default(params, "y", 0) * zoom), 1, 1};
+  gtk_popover_set_pointing_to(GTK_POPOVER(p->popover), &at);
+  gtk_popover_set_position(GTK_POPOVER(p->popover), GTK_POS_BOTTOM);
+  gtk_popover_set_has_arrow(GTK_POPOVER(p->popover), FALSE);
+  gtk_widget_set_halign(p->popover, GTK_ALIGN_START);
+  g_signal_connect(p->popover, "closed", G_CALLBACK(on_popup_closed), p);
+  gtk_popover_popup(GTK_POPOVER(p->popover));
+}
+
 static void handle_request(gint64 id, const char *method, JsonObject *p) {
   int width = (int)json_object_get_int_member_with_default(p, "width", 800);
   int height = (int)json_object_get_int_member_with_default(p, "height", 600);
@@ -1039,6 +1262,28 @@ static void handle_request(gint64 id, const char *method, JsonObject *p) {
     channel_respond(id, result);
     return;
   }
+  // Test-only: chooses an item of the open popup as a click would. |path|
+  // indexes the request's items, separators included.
+  if (settings.test_hooks && !strcmp(method, "test.choosePopup")) {
+    JsonNode *path = json_object_get_member(p, "path");
+    GString *key = g_string_new(NULL);
+    for (guint i = 0; path && JSON_NODE_HOLDS_ARRAY(path) && i < json_array_get_length(json_node_get_array(path)); i++)
+      g_string_append_printf(key, "%s%" G_GINT64_FORMAT, i ? "," : "", json_array_get_int_element(json_node_get_array(path), i));
+    guint n = popup ? GPOINTER_TO_UINT(g_hash_table_lookup(popup->paths, key->str)) : 0;
+    g_string_free(key, TRUE);
+    if (!n) {
+      channel_fail(id, "bad_params", "no open popup item at that path");
+      return;
+    }
+    char name[24];
+    g_snprintf(name, sizeof name, "c%u", n - 1);
+    GActionGroup *group = popup->actions;
+    if (g_action_group_get_action_enabled(group, name))
+      g_action_group_activate_action(group, name, NULL);
+    popup_close();
+    channel_respond(id, NULL);
+    return;
+  }
   if (settings.test_hooks && !strcmp(method, "test.clickAppMenu")) {
     JsonNode *path = json_object_get_member(p, "path");
     GPtrArray *items = app_menu;
@@ -1063,7 +1308,7 @@ static void handle_request(gint64 id, const char *method, JsonObject *p) {
 
   static const char *window_methods[] = {"window.close", "window.setTitle", "window.focus",
                                          "webview.navigate", "webview.executeScript", "ipc.send",
-                                         "dialog.openFile", "test.evaluate", NULL};
+                                         "dialog.openFile", "menu.popup", "test.evaluate", NULL};
   gboolean known = FALSE;
   for (const char **m = window_methods; *m; m++)
     if (!strcmp(method, *m))
@@ -1124,6 +1369,8 @@ static void handle_request(gint64 id, const char *method, JsonObject *p) {
     channel_respond(id, NULL);
   } else if (!strcmp(method, "dialog.openFile")) {
     open_file_dialog(id, w, p);
+  } else if (!strcmp(method, "menu.popup")) {
+    show_popup(id, w, p);
   } else if (!strcmp(method, "test.evaluate")) {
     // Test-only (--neutron-test-hooks): the JSON result of awaiting the
     // script in the main frame's page world.
@@ -1226,7 +1473,7 @@ int main(int argc, char **argv) {
   channel_start(handle_request, quit);
 
   JsonArray *caps = json_array_new();
-  const char *names[] = {"window", "webview", "ipc", "dialog", "app-menu"};
+  const char *names[] = {"window", "webview", "ipc", "dialog", "menu", "app-menu"};
   for (size_t i = 0; i < G_N_ELEMENTS(names); i++)
     json_array_add_string_element(caps, names[i]);
   if (settings.test_hooks)
