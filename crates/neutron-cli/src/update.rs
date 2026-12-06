@@ -15,7 +15,7 @@
 use neutron_manager::Store;
 use neutron_manager::InstalledCore;
 use neutron_update::{
-    allow_file_urls, apply_action, channels_in_use, collect_garbage, core_source, current_platform, fetch_manifest, insecure_installed, install_core,
+    allow_file_urls, apply_action, channels_in_use, collect_garbage_of, core_source, current_platform, fetch_manifest, insecure_installed, install_core,
     plan_core_updates, record_revocations, record_revocations_for, record_source, sources_in_use, unix_now, Action, MachineId, PackageSource, PublicKey,
 };
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, 
         failed |= update_from_env(store, data_dir, options)? != 0;
     }
     if apps {
-        failed |= update_app_channels(store, options.dry_run);
+        failed |= update_app_channels(store, data_dir, options.dry_run);
     }
     Ok(failed as i32)
 }
@@ -162,7 +162,8 @@ fn update_from_env(store: &Store, data_dir: &Path, options: &Options) -> Result<
     // Collection needs a verified manifest, so it is skipped when the
     // chosen channel could not be fetched.
     if let (Some(manifest), false) = (main_manifest, options.dry_run) {
-        match collect_garbage(store, data_dir, now, &manifest) {
+        // Apps' cores are collected with their own channels' manifests.
+        match collect_garbage_of(store, &users_cores(store), data_dir, now, &manifest) {
             Ok(report) => {
                 for core in report.removed {
                     println!("removed unused {}-{}", core.info.engine, core.info.version);
@@ -183,9 +184,9 @@ fn update_from_env(store: &Store, data_dir: &Path, options: &Options) -> Result<
 
 /// Updates the cores apps installed from their own channels, each from the
 /// channel that installed it and into the per-user store. A channel's
-/// manifest plans, revokes, and rolls back only its own cores. Returns
-/// whether any step failed.
-fn update_app_channels(store: &Store, dry_run: bool) -> bool {
+/// manifest plans, revokes, rolls back, and collects garbage among only its
+/// own cores. Returns whether any step failed.
+fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
     let Some(root) = neutron_manager::user_root() else {
         eprintln!("neutron: no per-user core store; not updating apps' cores");
         return true;
@@ -252,6 +253,23 @@ fn update_app_channels(store: &Store, dry_run: bool) -> bool {
                     eprintln!("neutron: {what}: {e}");
                     failed = true;
                 }
+            }
+        }
+        if dry_run {
+            continue;
+        }
+        match collect_garbage_of(store, &own(&source), data_dir, unix_now(), &manifest) {
+            Ok(report) => {
+                for core in report.removed {
+                    println!("removed unused {}-{}", core.info.engine, core.info.version);
+                }
+                for (core, e) in report.failed {
+                    eprintln!("neutron: not removing {}-{}: {e}", core.info.engine, core.info.version);
+                }
+            }
+            Err(e) => {
+                eprintln!("neutron: garbage collection for {label}: {e}");
+                failed = true;
             }
         }
     }

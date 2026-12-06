@@ -265,4 +265,17 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
     let out = update(Some((&official, &key.public().to_hex())));
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(env.installed(), ["chromium-156.0.2.1"]);
+
+    // The app's channel also collects its unused cores: after two more
+    // patches, the newest and the rollback copy stay, and 156.0.2.1, never
+    // used, goes.
+    env.publish(3, vec![env.core_release("156.0.4.1", false)]);
+    let out = update(None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.2.1", "chromium-156.0.4.1"]);
+    env.publish(4, vec![env.core_release("156.0.4.1", false), env.core_release("156.0.5.1", false)]);
+    let out = update(None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("removed unused chromium-156.0.2.1"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.4.1", "chromium-156.0.5.1"]);
 }

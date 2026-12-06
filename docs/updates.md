@@ -162,8 +162,8 @@ One pass, in order:
 
 1. Fetch and verify `<URL>/<channel>.json` and its `.sig`, then do the same for every other channel an installed core came from (`channels_in_use`).
 2. For each manifest: add its revocations to `revoked.json`, print installed insecure cores with their advisory, then plan and apply installs and rollbacks into `--root` (default: the first store root). Cores an app's channel installed (in `sources.json`) take no part: the user's channels neither update, roll back, nor plan beside them.
-3. Collect garbage with the chosen channel's manifest. It is skipped when that manifest could not be fetched; a core in use by a running particle is reported and retried next time.
-4. For each app channel in `sources.json`: fetch and verify its manifest with its own keys and state, add to `revoked.json` only its insecure releases that it installed, and plan and apply updates and rollbacks over only its own cores, into the per-user store. Cores it installs are recorded with it.
+3. Collect garbage among the user's cores (not the ones in `sources.json`) with the chosen channel's manifest. It is skipped when that manifest could not be fetched; a core in use by a running particle is reported and retried next time.
+4. For each app channel in `sources.json`: fetch and verify its manifest with its own keys and state, add to `revoked.json` only its insecure releases that it installed, plan and apply updates and rollbacks over only its own cores, into the per-user store, then collect garbage among only its own cores with its manifest. Cores it installs are recorded with it.
 
 Without `NEUTRON_UPDATE_URL`, `neutron update` runs only step 4, and fails as before when no app channel installed anything. A channel the user chose that installs a core an app's channel had installed takes it over.
 
@@ -192,5 +192,4 @@ Cores go to the per-user store, so installing needs no administrator rights, and
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
 - There is no official release server or signing key; `neutron update` takes both from the environment, packages from `neutron build --update-url`, and nothing runs `neutron update` on a schedule.
 - The first-start download shows a notification, not a progress window.
-- Garbage collection runs only with the user's channel; an app channel's old cores stay until a pass with `NEUTRON_UPDATE_URL`.
 - A package's channel can add cores to the per-user store, and the user's other particles may then run them. A package's own code can already write there as the user, so this grants nothing new, but it is why per-machine cores come first in the search order.

@@ -140,9 +140,15 @@ pub struct GcReport {
 /// Needs a verified manifest: without one an insecure core could be kept as
 /// the rollback copy while the only good one is removed.
 pub fn collect_garbage(store: &Store, data_dir: &Path, now: u64, manifest: &Manifest) -> io::Result<GcReport> {
+    collect_garbage_of(store, &store.list(), data_dir, now, manifest)
+}
+
+/// [`collect_garbage`] among `cores` only, the ones `manifest`'s channel
+/// manages: the newest and rollback versions are judged among them alone.
+pub fn collect_garbage_of(store: &Store, cores: &[InstalledCore], data_dir: &Path, now: u64, manifest: &Manifest) -> io::Result<GcReport> {
     let usage = read_usage(data_dir)?;
     let mut report = GcReport::default();
-    for core in gc_candidates(&store.list(), &usage, now, GC_AGE, Some(manifest)) {
+    for core in gc_candidates(cores, &usage, now, GC_AGE, Some(manifest)) {
         match store.remove(&core) {
             Ok(()) => report.removed.push(core),
             Err(e) => report.failed.push((core, e)),
