@@ -51,9 +51,20 @@ try {
 
 	await quit(a)
 	await quit(b)
-	const again = await open('dev.neutron.storage-a')
+	let again = await open('dev.neutron.storage-a')
 	const persisted = await again.run(`localStorage.getItem('owner')`)
 	report(persisted === 'a', "a restarted particle finds its own localStorage in its profile", `sees ${persisted}`)
+	// A value written just before app.quit is kept: the host lets the engine
+	// save storage before it exits. Several rounds, as losing it is a race.
+	const lost = []
+	for (let round = 1; round <= 5; round++) {
+		await again.run(`localStorage.setItem('round', '${round}'); 1`)
+		await quit(again)
+		again = await open('dev.neutron.storage-a')
+		const seen = await again.run(`localStorage.getItem('round')`)
+		if (seen !== String(round)) lost.push(`round ${round} saw ${seen}`)
+	}
+	report(lost.length === 0, 'a value written right before app.quit survives the restart', lost.join(', ') || '5 rounds')
 	const fresh = await open('dev.neutron.storage-c')
 	const empty = await fresh.run(`localStorage.getItem('owner')`)
 	report(empty === null, 'a new particle starts with empty localStorage', `sees ${empty}`)
