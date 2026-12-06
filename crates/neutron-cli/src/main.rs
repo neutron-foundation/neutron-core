@@ -15,10 +15,12 @@
 //! `neutron run` first installs missing cores from the release channel in
 //! NEUTRON_UPDATE_URL, or with `--install-cores` (which packaged apps use)
 //! from the particle's own channel file (see bootstrap.rs).
-//!   neutron update [--channel NAME] [--root DIR] [--dry-run]
+//!   neutron update [--channel NAME] [--root DIR] [--dry-run] [--scheduled]
+//!   neutron schedule install [--exe PATH] | remove | status
 
 mod bootstrap;
 mod build;
+mod schedule;
 mod update;
 
 use neutron_launcher::{particle::Particle, resolve_core, resolve_runtime, run, Options};
@@ -85,6 +87,10 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 }
             }
             bootstrap::install_missing(&particle, &store, install_cores)?;
+            if install_cores {
+                // A packaged app keeps the cores apps installed patched.
+                schedule::ensure(&store);
+            }
             let core = resolve_core(&particle, &store)?;
             let runtime = resolve_runtime(&particle, &store)?;
             if std::env::var_os("NEUTRON_NO_SANDBOX").is_some() {
@@ -136,6 +142,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 channel: "stable".into(),
                 root: store.roots.first().cloned().ok_or("no core root")?,
                 dry_run: false,
+                scheduled: false,
             };
             let mut it = rest.iter();
             while let Some(a) = it.next() {
@@ -143,10 +150,26 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     "--channel" => options.channel = it.next().ok_or("--channel needs a value")?.to_string(),
                     "--root" => options.root = PathBuf::from(it.next().ok_or("--root needs a value")?),
                     "--dry-run" => options.dry_run = true,
+                    "--scheduled" => options.scheduled = true,
                     other => return Err(format!("unknown option {other}")),
                 }
             }
             update::update(&store, &neutron_launcher::particle::data_dir(), &options)
+        }
+        ["schedule", "install", rest @ ..] => {
+            let exe = match rest {
+                ["--exe", e] => PathBuf::from(e),
+                [] => schedule::this_exe()?,
+                _ => return Err("usage: neutron schedule install [--exe PATH]".into()),
+            };
+            schedule::install(&exe)?;
+            println!("neutron update runs every {} hours: {}", schedule::INTERVAL_HOURS, exe.display());
+            Ok(0)
+        }
+        ["schedule", "remove"] => schedule::remove().map(|()| 0),
+        ["schedule", "status"] => {
+            print!("{}", schedule::status()?);
+            Ok(0)
         }
         ["resolve", dir] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
@@ -184,6 +207,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
-        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run]".into()),
+        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run] [--scheduled] | schedule install [--exe PATH] | schedule remove | schedule status".into()),
     }
 }

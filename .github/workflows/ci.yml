@@ -142,6 +142,53 @@ jobs:
           Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Neutron"
           Remove-AppxPackage $pkg.PackageFullName
           if (Get-AppxPackage dev.neutron.examples.hello) { throw 'not removed' }
+      - name: Schedule updates
+        run: |
+          set -x
+          n=target/release/neutron
+          case "$RUNNER_OS" in
+          Linux)
+            # A systemd user manager, as a desktop session has.
+            sudo loginctl enable-linger "$USER"
+            export XDG_RUNTIME_DIR=/run/user/$(id -u)
+            for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+            export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+            $n schedule install
+            systemctl --user is-enabled neutron-update.timer
+            systemctl --user is-active neutron-update.timer
+            $n schedule status
+            # Run it now, as the timer will; with nothing to update it succeeds.
+            systemctl --user start neutron-update.service
+            systemctl --user show -p Result --value neutron-update.service | grep -qx success
+            $n schedule remove
+            if systemctl --user is-enabled neutron-update.timer; then exit 1; fi
+            ;;
+          macOS)
+            $n schedule install
+            $n schedule status | grep -E "state =|program|run interval"
+            # RunAtLoad runs it once now.
+            log=~/Library/Logs/Neutron/update.log
+            for i in $(seq 1 30); do grep -q "nothing to update" "$log" 2>/dev/null && break; sleep 1; done
+            cat "$log"
+            grep -q "nothing to update" "$log"
+            $n schedule remove
+            if launchctl print "gui/$(id -u)/dev.neutron.update" >/dev/null 2>&1; then exit 1; fi
+            ;;
+          Windows)
+            $n schedule install
+            schtasks //Run //TN "Neutron Update"
+            # A task that never ran reports 267011; 0 is a successful run.
+            for i in $(seq 1 30); do
+              r=$(schtasks //Query //TN "Neutron Update" //V //FO LIST | tr -d '\r')
+              echo "$r" | grep -Eq "Last Result: +0$" && echo "$r" | grep -Eq "Status: +Ready" && break
+              sleep 1
+            done
+            echo "$r" | grep -E "Task To Run|Last Result|Status|Repeat: Every"
+            echo "$r" | grep -Eq "Last Result: +0$"
+            $n schedule remove
+            if schtasks //Query //TN "Neutron Update" >/dev/null 2>&1; then exit 1; fi
+            ;;
+          esac
       - name: Progress window
         run: |
           set -x

@@ -26,6 +26,9 @@ pub struct Options {
     pub root: PathBuf,
     /// Only report what would be done.
     pub dry_run: bool,
+    /// Run by the schedule (schedule.rs): with no channel set and no app
+    /// channels, there is nothing to do, which is not an error.
+    pub scheduled: bool,
 }
 
 /// Where releases come from: the server's base URL and the keys trusted to
@@ -70,8 +73,13 @@ impl Source {
 /// printed and later steps still run.
 pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
     let apps = !sources_in_use(&store.list()).is_empty();
+    let env = std::env::var_os("NEUTRON_UPDATE_URL").is_some();
+    if options.scheduled && !env && !apps {
+        println!("nothing to update");
+        return Ok(0);
+    }
     let mut failed = false;
-    if std::env::var_os("NEUTRON_UPDATE_URL").is_some() || !apps {
+    if env || !apps {
         match update_from_env(store, data_dir, options) {
             Ok(code) => failed |= code != 0,
             // With no app channels to run, a bad setting is the result.

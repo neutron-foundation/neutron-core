@@ -171,6 +171,18 @@ State (`machine-id`, `<channel>.state.json`, and the download work directory) li
 
 `neutron run` records each particle's engine and runtime cores with `record_use`, which is what garbage collection reads.
 
+## Scheduled updates
+
+`neutron schedule install [--exe PATH]` runs `neutron update --scheduled` every 6 hours as the current user, with no administrator rights:
+
+- Linux: a systemd user timer, `~/.config/systemd/user/neutron-update.timer` (and `.service`), at 00:00, 06:00, 12:00, and 18:00 with up to an hour of random delay, catching up after the machine was off. Needs a systemd user session.
+- macOS: a LaunchAgent, `~/Library/LaunchAgents/dev.neutron.update.plist`, at login and every 6 hours, logging to `~/Library/Logs/Neutron/update.log`.
+- Windows: a Task Scheduler task, `Neutron Update`, every 6 hours while the user is logged on, on battery too, and as soon as possible after a missed run.
+
+`neutron schedule status` shows it and `neutron schedule remove` removes it. With `--scheduled`, `neutron update` exits 0 when there is nothing to update (no `NEUTRON_UPDATE_URL` and no app channels). The scheduled run sees the default store, not one set by `NEUTRON_CORES`.
+
+An app started from a package (`neutron run --install-cores`) schedules updates by itself once the store holds cores from app channels, running its own executable: the AppImage file for an AppImage, and on Windows the app's GUI copy of the launcher, so no console window opens. A later start schedules again only when the scheduled executable no longer exists, such as after that app was uninstalled; after `neutron schedule remove` it never does. Starts with `NEUTRON_CORES` set do not schedule. `<per-user store>/.neutron-update/schedule.json` records the choice.
+
 ## First start: installing missing cores
 
 Before `neutron run` starts a particle, it checks that an installed core satisfies the particle's `engine` and its `backend.runtime`. For each that none satisfies, it installs one from a release channel:
@@ -187,9 +199,10 @@ Cores go to the per-user store, so installing needs no administrator rights, and
 
 ## Known gaps
 
+- An app installed from MSIX schedules its own executable inside `WindowsApps`; Task Scheduler running it there, outside the package, is untested.
+
 - Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
 - Particle installs keep no rollback copy, and refuse nothing older than the installed version.
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
-- There is no official release server or signing key; `neutron update` takes both from the environment, packages from `neutron build --update-url`, and nothing runs `neutron update` on a schedule.
-- The first-start download shows a notification, not a progress window.
+- There is no official release server or signing key; `neutron update` takes both from the environment, packages from `neutron build --update-url`. Only cores from app channels get scheduled updates by themselves; the user's channel runs on the schedule only if `NEUTRON_UPDATE_URL` is set in the schedule's environment, which `neutron schedule install` does not do.
 - A package's channel can add cores to the per-user store, and the user's other particles may then run them. A package's own code can already write there as the user, so this grants nothing new, but it is why per-machine cores come first in the search order.
