@@ -56,7 +56,7 @@ impl Channel {
 }
 
 fn channel_for(particle_dir: &Path, package: bool) -> Result<Option<Channel>, String> {
-    if std::env::var_os("NEUTRON_UPDATE_URL").is_some() {
+    if crate::update::env_url().is_some() {
         return Ok(Some(Channel { source: Source::from_env()?, name: "stable".into(), trusted: true }));
     }
     let path = particle_dir.join(CHANNEL_FILE);

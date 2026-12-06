@@ -154,9 +154,14 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     other => return Err(format!("unknown option {other}")),
                 }
             }
-            update::update(&store, &neutron_launcher::particle::data_dir(), &options)
+            let result = update::update(&store, &neutron_launcher::particle::data_dir(), &options);
+            if options.scheduled {
+                schedule::record_run(&result);
+            }
+            result
         }
         ["schedule", "install", rest @ ..] => {
+            schedule::check_default_store()?;
             let (mut exe, mut channel, mut root) = (None, "stable".to_string(), None);
             let mut it = rest.iter();
             while let Some(a) = it.next() {
@@ -169,7 +174,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 }
             }
             let exe = match exe {
-                Some(e) => e,
+                Some(e) => std::path::absolute(&e).map_err(|err| format!("{}: {err}", e.display()))?,
                 None => schedule::this_exe()?,
             };
             // The user's channel, from NEUTRON_UPDATE_URL and NEUTRON_UPDATE_KEYS.
@@ -183,7 +188,10 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
-        ["schedule", "remove"] => schedule::remove().map(|()| 0),
+        ["schedule", "remove"] => {
+            schedule::check_default_store()?;
+            schedule::remove().map(|()| 0)
+        }
         ["schedule", "status"] => {
             print!("{}", schedule::status()?);
             Ok(0)

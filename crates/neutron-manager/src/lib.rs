@@ -234,14 +234,17 @@ impl Store {
     }
 
     /// The core for the first requirement that any installed core satisfies,
-    /// choosing the newest matching version. Revoked cores are skipped.
+    /// choosing the newest matching version. A core any root revokes is
+    /// skipped in every root, so a revocation the user's update recorded in
+    /// the per-user store also stops a copy in the per-machine store that
+    /// the user cannot remove.
     ///
     /// Roots are searched in order and the first root with a match wins, so
     /// a core the user can write never overrides one in an admin-only root.
     pub fn resolve(&self, requirements: &[EngineRequirement]) -> Option<InstalledCore> {
+        let revoked: Vec<String> = self.roots.iter().flat_map(|r| revoked(r)).collect();
         requirements.iter().find_map(|req| {
             self.roots.iter().find_map(|root| {
-                let revoked = revoked(root);
                 Store::new(vec![root.clone()])
                     .list()
                     .into_iter()
@@ -547,6 +550,21 @@ mod tests {
         fs::write(root.join(REVOKED_FILE), json!(["chromium-156.0.8078.129"]).to_string()).unwrap();
         assert_eq!(pick(json!({ "chromium": "^156" })), Some("chromium-156.0.8078.99".into()));
         assert!(Store::is_revoked(&store.list().into_iter().find(|c| c.info.version == "156.0.8078.129").unwrap()));
+    }
+
+    #[test]
+    fn a_revocation_in_any_root_applies_to_every_root() {
+        // A per-machine core the user cannot remove, revoked by an update the
+        // user ran into their own store, gives way to the user's patch.
+        let tmp = tempdir();
+        let (machine, user) = (tmp.join("machine"), tmp.join("user"));
+        let store = Store::new(vec![machine.clone(), user.clone()]);
+        store.install_dir(&fake_core(&tmp.join("s"), "chromium", "156.0.1.1"), &machine).unwrap();
+        store.install_dir(&fake_core(&tmp.join("s"), "chromium", "156.0.2.1"), &user).unwrap();
+        let req = parse_requirements(json!({ "chromium": "^156" }).as_object().unwrap()).unwrap();
+        assert_eq!(store.resolve(&req).unwrap().dir, machine.join("chromium-156.0.1.1"));
+        fs::write(user.join(REVOKED_FILE), json!(["chromium-156.0.1.1"]).to_string()).unwrap();
+        assert_eq!(store.resolve(&req).unwrap().dir, user.join("chromium-156.0.2.1"));
     }
 
     #[test]

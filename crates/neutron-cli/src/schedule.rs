@@ -4,12 +4,15 @@
 //! - Linux: a systemd user timer (`neutron-update.timer`).
 //! - macOS: a LaunchAgent (`dev.neutron.update`), logging to
 //!   `~/Library/Logs/Neutron/update.log`.
-//! - Windows: a Task Scheduler task (`Neutron Update`).
+//! - Windows: a Task Scheduler task (`Neutron Update (<user>)`).
 //!
 //! An app started from a package calls [`ensure`], which sets this up once
 //! the store holds cores from app channels, and again only when the
 //! scheduled executable has gone (such as when the app it was in was
 //! uninstalled). `neutron schedule remove` turns it off for good.
+//!
+//! The scheduled run sees the default store, so nothing here works on a
+//! store set by `NEUTRON_CORES`.
 
 use neutron_manager::Store;
 use serde_json::{json, Value};
@@ -20,28 +23,65 @@ use std::process::Command;
 pub const INTERVAL_HOURS: u32 = 6;
 
 /// The executable a schedule runs: the AppImage file when running from
-/// one, whose mounted path goes away, else this executable.
+/// one, whose mounted path goes away, else this executable. `APPIMAGE` is
+/// trusted only when this executable is inside the AppImage's mount
+/// (`APPDIR`), since a terminal started from another AppImage passes its
+/// `APPIMAGE` on.
 pub fn this_exe() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("APPIMAGE") {
-        return Ok(PathBuf::from(p));
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if let (Some(image), Some(dir)) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) {
+        if !dir.is_empty() && exe.starts_with(&dir) {
+            return Ok(PathBuf::from(image));
+        }
     }
-    std::env::current_exe().map_err(|e| e.to_string())
+    Ok(exe)
+}
+
+/// Refuses to work on a store set by `NEUTRON_CORES`, which the scheduled
+/// run would not see.
+pub fn check_default_store() -> Result<(), String> {
+    if std::env::var_os("NEUTRON_CORES").is_some() {
+        return Err("the schedule updates the default core store; unset NEUTRON_CORES".into());
+    }
+    Ok(())
+}
+
+/// `<per-user store>/.neutron-update`, where the schedule's state lives.
+fn state_dir() -> Option<PathBuf> {
+    neutron_manager::user_root().map(|r| r.join(".neutron-update"))
 }
 
 /// What was last scheduled: `{ "exe": path, "channel": {...} }`, or
-/// `{ "disabled": true }` after `neutron schedule remove`.
-fn marker() -> Option<PathBuf> {
-    neutron_manager::user_root().map(|r| r.join(".neutron-update").join("schedule.json"))
+/// `{ "disabled": true }` after `neutron schedule remove`. Null when there
+/// is no such file; an error when it exists but cannot be read, so a
+/// damaged file is never taken as "never scheduled".
+fn read_marker() -> Result<Value, String> {
+    let Some(path) = state_dir().map(|d| d.join("schedule.json")) else { return Ok(Value::Null) };
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
-fn read_marker() -> Value {
-    marker().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// Writes `name` in the state directory through a temporary file, so a
+/// reader never sees it half written.
+fn write_state(name: &str, value: &Value) -> Result<(), String> {
+    let dir = state_dir().ok_or("no per-user core store")?;
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    fs::write(&tmp, value.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, dir.join(name)).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-fn write_marker(value: Value) -> Result<(), String> {
-    let path = marker().ok_or("no per-user core store")?;
-    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    fs::write(&path, value.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+/// Runs `f` holding the schedule's lock, so two apps starting at once do not
+/// leave the scheduler and `schedule.json` naming different executables.
+fn locked<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let dir = state_dir().ok_or("no per-user core store")?;
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let lock = fs::File::create(dir.join("schedule.lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    f()
 }
 
 /// The user's own release channel, which the scheduled run updates from
@@ -61,18 +101,24 @@ pub struct UserChannel {
 
 impl UserChannel {
     /// From `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS`; None when the
-    /// URL is not set. Checked as `neutron update` checks them.
+    /// URL is not set. Checked as `neutron update` checks them; the root
+    /// must be one of the default store's roots.
     pub fn from_env(name: String, root: Option<PathBuf>) -> Result<Option<UserChannel>, String> {
-        let Some(url) = std::env::var("NEUTRON_UPDATE_URL").ok().filter(|u| !u.is_empty()) else { return Ok(None) };
+        let Some(url) = crate::update::env_url() else { return Ok(None) };
         let keys: Vec<String> = std::env::var("NEUTRON_UPDATE_KEYS").unwrap_or_default().split(',').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect();
         crate::update::Source::new(url.clone(), keys.iter().map(String::as_str), "NEUTRON_UPDATE_KEYS")?;
         if !neutron_manager::valid_engine(&name) {
             return Err(format!("bad channel name {name:?}"));
         }
         let root = match root {
-            Some(r) => r,
+            Some(r) => std::path::absolute(&r).map_err(|e| format!("{}: {e}", r.display()))?,
             None => neutron_manager::user_root().ok_or("no per-user core store")?,
         };
+        let roots = neutron_manager::default_roots();
+        if !roots.contains(&root) {
+            let list: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+            return Err(format!("{} is not a core store; use one of: {}", root.display(), list.join(", ")));
+        }
         let allow_file = std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1");
         Ok(Some(UserChannel { url, keys, name, root, allow_file }))
     }
@@ -93,40 +139,86 @@ impl UserChannel {
     }
 }
 
-/// The user's channel saved by `schedule install`, if any.
+/// The user's channel saved by `schedule install`, if any. An error when
+/// `schedule.json` is damaged, so the run reports it instead of quietly
+/// skipping the user's channel.
 pub fn saved_channel() -> Option<Result<UserChannel, String>> {
-    let marker = read_marker();
-    let channel = marker.get("channel").filter(|c| !c.is_null())?;
-    Some(UserChannel::of_json(channel))
+    match read_marker() {
+        Ok(marker) => marker.get("channel").filter(|c| !c.is_null()).map(UserChannel::of_json),
+        Err(e) => Some(Err(e)),
+    }
 }
 
-/// Schedules `exe`. With a channel, the scheduled run also updates from it;
-/// without one, a channel saved before is kept, so an app rescheduling with
-/// its own executable keeps the user's channel.
+/// Schedules `exe`, an absolute path to an existing file. With a channel,
+/// the scheduled run also updates from it; without one, a channel saved
+/// before is kept, so an app rescheduling with its own executable keeps
+/// the user's channel.
 pub fn install(exe: &Path, channel: Option<&UserChannel>) -> Result<(), String> {
-    if exe.to_str().is_none_or(|s| s.contains(['\n', '\r'])) {
-        return Err(format!("{}: cannot schedule this path", exe.display()));
+    locked(|| install_locked(exe, channel))
+}
+
+fn install_locked(exe: &Path, channel: Option<&UserChannel>) -> Result<(), String> {
+    if !exe.is_absolute() || !exe.is_file() || exe.to_str().is_none_or(|s| s.contains(['\n', '\r'])) {
+        return Err(format!("{}: cannot schedule this path; it must be an absolute path to an executable", exe.display()));
     }
     let channel = match channel {
         Some(c) => c.to_json(),
-        None => read_marker().get("channel").cloned().unwrap_or(Value::Null),
+        // A damaged schedule.json has no channel to keep.
+        None => read_marker().ok().and_then(|m| m.get("channel").cloned()).unwrap_or(Value::Null),
     };
     imp::install(exe)?;
-    write_marker(json!({ "exe": exe, "channel": channel }))
+    write_state("schedule.json", &json!({ "exe": exe, "channel": channel }))
 }
 
-/// Removes the schedule and forgets the saved channel.
+/// Removes the schedule and forgets the saved channel. Fails, recording
+/// nothing, when the scheduler could not remove an existing schedule.
 pub fn remove() -> Result<(), String> {
-    imp::remove()?;
-    write_marker(json!({ "disabled": true }))
+    locked(|| {
+        imp::remove()?;
+        write_state("schedule.json", &json!({ "disabled": true }))
+    })
+}
+
+/// Records how a scheduled run ended, for `schedule status`.
+pub fn record_run(result: &Result<i32, String>) {
+    let value = match result {
+        Ok(code) => json!({ "time": neutron_update::unix_now(), "code": code }),
+        Err(e) => json!({ "time": neutron_update::unix_now(), "code": 1, "error": e }),
+    };
+    if let Err(e) = write_state("last-run.json", &value) {
+        eprintln!("neutron: recording the run: {e}");
+    }
 }
 
 pub fn status() -> Result<String, String> {
+    let marker = read_marker();
+    if marker.as_ref().is_ok_and(|m| m["disabled"] == true) {
+        return Ok("not scheduled: turned off with `neutron schedule remove`\n".into());
+    }
     let mut text = imp::status()?;
     match saved_channel() {
-        Some(Ok(c)) => text += &format!("\nyour channel: {} at {} into {}\n", c.name, c.url, c.root.display()),
+        Some(Ok(c)) => {
+            text += &format!("\nyour channel: {} at {} into {}\n", c.name, c.url, c.root.display());
+            text += &format!("trusted keys: {}\n", c.keys.join(", "));
+            if c.allow_file {
+                text += "file:// URLs allowed\n";
+            }
+        }
         Some(Err(e)) => text += &format!("\nyour channel: {e}\n"),
         None => text += "\nyour channel: none (only apps' channels are updated)\n",
+    }
+    let last = state_dir().and_then(|d| fs::read(d.join("last-run.json")).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    match last {
+        Some(run) => {
+            let ago = neutron_update::unix_now().saturating_sub(run["time"].as_u64().unwrap_or(0)) / 60;
+            let outcome = match (run["code"].as_i64(), run["error"].as_str()) {
+                (_, Some(e)) => format!("failed: {e}"),
+                (Some(0), None) => "succeeded".into(),
+                _ => "had failures; see the log".into(),
+            };
+            text += &format!("last run: {ago} minutes ago, {outcome}\n");
+        }
+        None => text += "last run: none yet\n",
     }
     Ok(text)
 }
@@ -134,25 +226,30 @@ pub fn status() -> Result<String, String> {
 /// On an app's start: schedules updates if the store holds cores from app
 /// channels and they are not scheduled with an executable that still
 /// exists. Failures are printed, never fatal. Skipped with `NEUTRON_CORES`,
-/// a store the scheduled run would not see.
+/// a store the scheduled run would not see, and when `schedule.json` is
+/// damaged, which might hide a `schedule remove`.
 pub fn ensure(store: &Store) {
-    if std::env::var_os("NEUTRON_CORES").is_some() || neutron_update::sources_in_use(&store.list()).is_empty() {
+    if check_default_store().is_err() || state_dir().is_none() || neutron_update::sources_in_use(&store.list()).is_empty() {
         return;
     }
-    if marker().is_none() {
-        return;
-    }
-    let recorded = read_marker();
-    if recorded["disabled"] == true || recorded["exe"].as_str().is_some_and(|e| Path::new(e).is_file()) {
-        return;
-    }
-    match this_exe().and_then(|exe| install(&exe, None)) {
-        Ok(()) => eprintln!("neutron: scheduled core updates every {INTERVAL_HOURS} hours"),
+    let scheduled = locked(|| {
+        let recorded = read_marker()?;
+        if recorded["disabled"] == true || recorded["exe"].as_str().is_some_and(|e| Path::new(e).is_file()) {
+            return Ok(false);
+        }
+        install_locked(&this_exe()?, None).map(|()| true)
+    });
+    match scheduled {
+        Ok(true) => eprintln!("neutron: scheduled core updates every {INTERVAL_HOURS} hours"),
+        Ok(false) => {}
         Err(e) => eprintln!("neutron: scheduling core updates: {e}"),
     }
 }
 
 fn run(cmd: &mut Command) -> Result<String, String> {
+    // A GUI app must not flash a console window for each scheduler call.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0800_0000); // CREATE_NO_WINDOW
     let name = cmd.get_program().to_string_lossy().into_owned();
     let out = cmd.output().map_err(|e| format!("{name}: {e}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -181,10 +278,10 @@ mod imp {
         Ok(config.join("systemd").join("user"))
     }
 
-    /// One ExecStart word: quoted, with systemd's specifiers and variables
-    /// escaped.
+    /// The ExecStart executable: quoted, with systemd's specifiers escaped.
+    /// systemd expands `$` only in arguments, so it stays as it is here.
     pub(super) fn exec_word(s: &str) -> String {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$"))
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
     }
 
     pub(super) fn units(exe: &Path) -> (String, String) {
@@ -213,8 +310,10 @@ mod imp {
     }
 
     pub fn remove() -> Result<(), String> {
-        let _ = systemctl(&["disable", "--now", &format!("{UNIT}.timer")]);
         let dir = unit_dir()?;
+        if dir.join(format!("{UNIT}.timer")).exists() {
+            systemctl(&["disable", "--now", &format!("{UNIT}.timer")])?;
+        }
         for ext in ["timer", "service"] {
             let _ = fs::remove_file(dir.join(format!("{UNIT}.{ext}")));
         }
@@ -282,7 +381,10 @@ mod imp {
     }
 
     pub fn remove() -> Result<(), String> {
-        let _ = run(Command::new("launchctl").args(["bootout", &format!("{}/{LABEL}", domain()?)]));
+        let job = format!("{}/{LABEL}", domain()?);
+        if run(Command::new("launchctl").args(["print", &job])).is_ok() {
+            run(Command::new("launchctl").args(["bootout", &job]))?;
+        }
         let _ = fs::remove_file(plist_path()?);
         Ok(())
     }
@@ -298,7 +400,17 @@ mod imp {
     use std::path::Path;
     use std::process::Command;
 
-    const TASK: &str = "Neutron Update";
+    /// Tasks in the root folder are shared by every user of the machine,
+    /// so each user's task carries their name.
+    pub(super) fn task_name() -> String {
+        let part = |v: &str| std::env::var(v).unwrap_or_default().chars().filter(|c| !"\\/:*?\"<>|".contains(*c)).collect::<String>();
+        let (domain, user) = (part("USERDOMAIN"), part("USERNAME"));
+        match (domain.is_empty(), user.is_empty()) {
+            (_, true) => "Neutron Update".into(),
+            (true, false) => format!("Neutron Update ({user})"),
+            (false, false) => format!("Neutron Update ({domain}-{user})"),
+        }
+    }
 
     /// A task for the current user, run while they are logged on: every
     /// few hours, as soon as possible after a missed run, on battery too.
@@ -312,6 +424,7 @@ mod imp {
       <Repetition><Interval>PT{INTERVAL_HOURS}H</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
       <StartBoundary>2026-01-01T00:00:00</StartBoundary>
       <Enabled>true</Enabled>
+      <RandomDelay>PT1H</RandomDelay>
     </TimeTrigger>
   </Triggers>
   <Settings>
@@ -338,7 +451,7 @@ mod imp {
         bytes.extend(task_xml(exe).encode_utf16().flat_map(u16::to_le_bytes));
         let file = tempfile_path();
         std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-        let made = run(Command::new("schtasks").args(["/Create", "/F", "/TN", TASK, "/XML"]).arg(&file));
+        let made = run(Command::new("schtasks").args(["/Create", "/F", "/TN", &task_name(), "/XML"]).arg(&file));
         let _ = std::fs::remove_file(&file);
         made.map(|_| ())
     }
@@ -348,12 +461,15 @@ mod imp {
     }
 
     pub fn remove() -> Result<(), String> {
-        let _ = run(Command::new("schtasks").args(["/Delete", "/F", "/TN", TASK]));
+        let task = task_name();
+        if run(Command::new("schtasks").args(["/Query", "/TN", &task])).is_ok() {
+            run(Command::new("schtasks").args(["/Delete", "/F", "/TN", &task]))?;
+        }
         Ok(())
     }
 
     pub fn status() -> Result<String, String> {
-        run(Command::new("schtasks").args(["/Query", "/TN", TASK, "/V", "/FO", "LIST"]))
+        run(Command::new("schtasks").args(["/Query", "/TN", &task_name(), "/V", "/FO", "LIST"]))
     }
 }
 
@@ -378,7 +494,7 @@ mod tests {
 
     #[test]
     fn systemd_units_quote_the_executable() {
-        assert_eq!(exec_word(r#"/opt/My App/50% "x"/$HOME\n"#), r#""/opt/My App/50%% \"x\"/$$HOME\\n""#);
+        assert_eq!(exec_word(r#"/opt/My App/50% "x"/$HOME\n"#), r#""/opt/My App/50%% \"x\"/$HOME\\n""#);
         let (service, timer) = units(Path::new("/home/a b/Hello.AppImage"));
         assert!(service.contains("ExecStart=\"/home/a b/Hello.AppImage\" update --scheduled\n"), "{service}");
         assert!(timer.contains("Persistent=true") && timer.contains("WantedBy=timers.target"), "{timer}");

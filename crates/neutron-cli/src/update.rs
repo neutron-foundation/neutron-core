@@ -38,11 +38,16 @@ pub struct Source {
     pub keys: Vec<PublicKey>,
 }
 
+/// `NEUTRON_UPDATE_URL`, when set and not empty: the user's channel.
+pub fn env_url() -> Option<String> {
+    std::env::var("NEUTRON_UPDATE_URL").ok().filter(|u| !u.is_empty())
+}
+
 impl Source {
     /// From `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS`; also applies
     /// `NEUTRON_UPDATE_ALLOW_FILE`.
     pub fn from_env() -> Result<Source, String> {
-        let url = std::env::var("NEUTRON_UPDATE_URL").map_err(|_| "NEUTRON_UPDATE_URL is not set; it names the release server")?;
+        let url = env_url().ok_or("NEUTRON_UPDATE_URL is not set; it names the release server")?;
         let keys = std::env::var("NEUTRON_UPDATE_KEYS").map_err(|_| "NEUTRON_UPDATE_KEYS is not set; it lists the trusted public keys")?;
         allow_file_urls(std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1"));
         Source::new(url, keys.split(','), "NEUTRON_UPDATE_KEYS")
@@ -74,7 +79,7 @@ impl Source {
 /// printed and later steps still run.
 pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
     let apps = !sources_in_use(&store.list()).is_empty();
-    let env = std::env::var_os("NEUTRON_UPDATE_URL").is_some();
+    let env = env_url().is_some();
     // A scheduled run has none of the user's environment, so it uses the
     // channel `neutron schedule install` saved from it.
     let saved = if options.scheduled && !env { crate::schedule::saved_channel() } else { None };

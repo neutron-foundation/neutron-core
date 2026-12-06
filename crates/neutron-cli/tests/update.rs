@@ -208,6 +208,12 @@ fn scheduled_run_uses_the_saved_channel() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(text(&out).contains("not signed by a trusted key"), "{}", text(&out));
     assert_eq!(env.installed(), ["chromium-156.0.1.1", "chromium-156.0.2.1"]);
+
+    // A damaged schedule.json is an error, not "no channel saved".
+    fs::write(&marker, "{\"exe\": \"/x\", \"chan").unwrap();
+    let out = scheduled();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("schedule.json"), "{}", text(&out));
 }
 
 /// `neutron run` on a machine without the particle's core: the core comes

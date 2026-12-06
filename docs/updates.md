@@ -177,9 +177,9 @@ State (`machine-id`, `<channel>.state.json`, and the download work directory) li
 
 - Linux: a systemd user timer, `~/.config/systemd/user/neutron-update.timer` (and `.service`), at 00:00, 06:00, 12:00, and 18:00 with up to an hour of random delay, catching up after the machine was off. Needs a systemd user session.
 - macOS: a LaunchAgent, `~/Library/LaunchAgents/dev.neutron.update.plist`, at login and every 6 hours, logging to `~/Library/Logs/Neutron/update.log`.
-- Windows: a Task Scheduler task, `Neutron Update`, every 6 hours while the user is logged on, on battery too, and as soon as possible after a missed run.
+- Windows: a Task Scheduler task, `Neutron Update (<domain>-<user>)` (the root task folder is shared by every user), every 6 hours with up to an hour of random delay while the user is logged on, on battery too, and as soon as possible after a missed run.
 
-Each run updates the cores apps installed from their channels and, if one is saved, the user's own channel. A scheduled run has none of the user's environment, so `neutron schedule install` saves the user's channel from `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS` when they are set, checked as `neutron update` checks them: the URL, keys, `--channel NAME` (default `stable`), `--root DIR`, and whether `NEUTRON_UPDATE_ALLOW_FILE=1` was set. The root defaults to the per-user store, not `neutron update`'s per-machine default, because the schedule runs without administrator rights. `neutron update --scheduled` uses the saved channel only when `NEUTRON_UPDATE_URL` is not set.
+Each run updates the cores apps installed from their channels and, if one is saved, the user's own channel. A scheduled run has none of the user's environment, so `neutron schedule install` saves the user's channel from `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS` when they are set, checked as `neutron update` checks them: the URL, keys, `--channel NAME` (default `stable`), `--root DIR`, and whether `NEUTRON_UPDATE_ALLOW_FILE=1` was set. The root defaults to the per-user store, not `neutron update`'s per-machine default, because the schedule runs without administrator rights; `--root` must be one of the default store's roots. A revocation recorded in any root hides that core in every root when a particle starts, so a per-machine core the user's channel revokes gives way to the per-user patch even though the scheduled run cannot remove it. An empty `NEUTRON_UPDATE_URL` counts as not set everywhere. `neutron update --scheduled` uses the saved channel only when `NEUTRON_UPDATE_URL` is not set.
 
 ```sh
 NEUTRON_UPDATE_URL=https://releases.example/channels \
@@ -187,9 +187,9 @@ NEUTRON_UPDATE_KEYS=<hex public key> \
 neutron schedule install [--channel stable] [--root DIR]
 ```
 
-Installing again without `NEUTRON_UPDATE_URL`, as an app does when it reschedules itself, keeps the saved channel. `neutron schedule status` shows the schedule and the saved channel, and `neutron schedule remove` removes the schedule and forgets the channel. With `--scheduled`, `neutron update` exits 0 when there is nothing to update (no channel set or saved, and no app channels). The scheduled run sees the default store, not one set by `NEUTRON_CORES`.
+Installing again without `NEUTRON_UPDATE_URL`, as an app does when it reschedules itself, keeps the saved channel. `neutron schedule status` shows the schedule, the saved channel with its trusted keys, and how the last scheduled run ended (recorded in `last-run.json`). `neutron schedule remove` removes the schedule and forgets the channel; it fails, changing nothing, if the scheduler cannot remove an existing schedule. `--exe` must name an existing file and is made absolute. `schedule install` and `schedule remove` refuse to run with `NEUTRON_CORES` set, since the schedule and its state belong to the default store. With `--scheduled`, `neutron update` exits 0 when there is nothing to update (no channel set or saved, and no app channels). The scheduled run sees the default store, not one set by `NEUTRON_CORES`.
 
-An app started from a package (`neutron run --install-cores`) schedules updates by itself once the store holds cores from app channels, running its own executable: the AppImage file for an AppImage, and on Windows the app's GUI copy of the launcher, so no console window opens. A later start schedules again only when the scheduled executable no longer exists, such as after that app was uninstalled; after `neutron schedule remove` it never does. Starts with `NEUTRON_CORES` set do not schedule. `<per-user store>/.neutron-update/schedule.json` records the choice and the user's saved channel.
+An app started from a package (`neutron run --install-cores`) schedules updates by itself once the store holds cores from app channels, running its own executable: the AppImage file for an AppImage (`APPIMAGE`, trusted only when this executable runs from that AppImage's `APPDIR`), and on Windows the app's GUI copy of the launcher, so no console window opens. A later start schedules again only when the scheduled executable no longer exists, such as after that app was uninstalled; after `neutron schedule remove` it never does. Starts with `NEUTRON_CORES` set do not schedule. `<per-user store>/.neutron-update/schedule.json` records the choice and the user's saved channel. It is written through a temporary file and changed under `schedule.lock`, so two apps starting at once schedule one executable. When it exists but cannot be parsed, an app start schedules nothing (it might hide a `schedule remove`) and a scheduled run reports the error.
 
 ## First start: installing missing cores
 
@@ -207,7 +207,9 @@ Cores go to the per-user store, so installing needs no administrator rights, and
 
 ## Known gaps
 
-- An app installed from MSIX schedules its own executable inside `WindowsApps`; Task Scheduler running it there, outside the package, is untested.
+- An app installed from MSIX schedules its own executable inside `WindowsApps`; Task Scheduler running it there, outside the package, is untested. That path includes the package version, so each app update leaves the schedule pointing at a missing file until the app next starts.
+- On Windows, `neutron schedule install` from the console `neutron.exe` schedules that console program, which opens a console window for each run. Packaged apps schedule their GUI launcher and do not.
+- On macOS, reinstalling the schedule (`launchctl bootout`) stops a run in progress; the next run finishes the work.
 
 - Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
 - Particle installs keep no rollback copy, and refuse nothing older than the installed version.

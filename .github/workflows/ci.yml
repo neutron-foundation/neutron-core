@@ -175,18 +175,20 @@ jobs:
             if launchctl print "gui/$(id -u)/dev.neutron.update" >/dev/null 2>&1; then exit 1; fi
             ;;
           Windows)
+            # Each user's task carries their name.
+            task="Neutron Update ($USERDOMAIN-$USERNAME)"
             $n schedule install
-            schtasks //Run //TN "Neutron Update"
+            schtasks //Run //TN "$task"
             # A task that never ran reports 267011; 0 is a successful run.
             for i in $(seq 1 30); do
-              r=$(schtasks //Query //TN "Neutron Update" //V //FO LIST | tr -d '\r')
+              r=$(schtasks //Query //TN "$task" //V //FO LIST | tr -d '\r')
               echo "$r" | grep -Eq "Last Result: +0$" && echo "$r" | grep -Eq "Status: +Ready" && break
               sleep 1
             done
             echo "$r" | grep -E "Task To Run|Last Result|Status|Repeat: Every"
             echo "$r" | grep -Eq "Last Result: +0$"
             $n schedule remove
-            if schtasks //Query //TN "Neutron Update" >/dev/null 2>&1; then exit 1; fi
+            if schtasks //Query //TN "$task" >/dev/null 2>&1; then exit 1; fi
             ;;
           esac
           # The user's channel is saved with the schedule, and forgotten by remove.
@@ -198,6 +200,8 @@ jobs:
           $n schedule install | tee "$RUNNER_TEMP/s.out"
           grep -q "set NEUTRON_UPDATE_URL" "$RUNNER_TEMP/s.out"
           $n schedule remove
+          # The schedule's state lives in the default store only.
+          if NEUTRON_CORES="$RUNNER_TEMP/alt" $n schedule install; then exit 1; fi
       - name: Progress window
         run: |
           set -x
