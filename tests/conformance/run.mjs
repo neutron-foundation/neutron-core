@@ -112,7 +112,8 @@ const allowed = await serve({
 const allowedOrigin = allowed.slice(0, -1)
 writeFileSync(
 	join(content, 'links.html'),
-	`<!doctype html><title>links</title><a href="${foreign}clicked" style="position: fixed; inset: 0">link</a>`,
+	`<!doctype html><title>links</title><a href="${foreign}clicked" style="position: fixed; inset: 0">link</a>
+<script>addEventListener('click', (e) => { if (e.isTrusted && e.shiftKey) neutron.send('seen', 1) }, true)</script>`,
 )
 
 const port = 9341
@@ -240,15 +241,18 @@ async function loadedAfter(start, url, ms = 15000) {
 // Only window.create may open a window: not a modified click on a link,
 // which asks the engine for a new window, and not a second launch on the
 // same profile, which an engine allowing one instance per profile hands to
-// the first. Lists the host's pages through its DevTools endpoint.
-async function windowChecks(windowId) {
-	const pages = async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((t) => t.type === 'page')
-	// Pages the controller did not ask for. Closes them, so that one failure
-	// does not fail the next check too.
+// the first. Lists the host's pages through its DevTools endpoint, or with
+// test.pages; clicks through DevTools, or on X11 with xdotool.
+async function windowChecks(windowId, cdp) {
+	const pages = cdp
+		? async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((t) => t.type === 'page')
+		: async () => (await request('test.pages')).result.pages.map((p) => ({ id: p.id, url: p.url ?? `window ${p.title}` }))
+	// Pages the controller did not ask for. Closes them where DevTools can,
+	// so that one failure does not fail the next check too.
 	const known = new Set((await pages()).map((t) => t.id))
 	async function strayPages() {
 		const stray = (await pages()).filter((t) => !known.has(t.id))
-		for (const t of stray) await fetch(`http://127.0.0.1:${port}/json/close/${t.id}`).catch(() => {})
+		if (cdp) for (const t of stray) await fetch(`http://127.0.0.1:${port}/json/close/${t.id}`).catch(() => {})
 		return stray.map((t) => t.url)
 	}
 	async function devtools(urlPrefix, commands) {
@@ -264,19 +268,41 @@ async function windowChecks(windowId) {
 		}
 		ws.close()
 	}
+	// A real shift-click at (100, 100) in the window, or false if there is
+	// no way to make one.
+	async function shiftClick(url) {
+		if (cdp) {
+			const click = { x: 100, y: 100, button: 'left', clickCount: 1, modifiers: 8 }
+			await devtools(url, [
+				['Input.dispatchMouseEvent', { type: 'mousePressed', ...click }],
+				['Input.dispatchMouseEvent', { type: 'mouseReleased', ...click }],
+			])
+			return true
+		}
+		if (process.platform !== 'linux' || !process.env.DISPLAY) return false
+		try {
+			const id = execFileSync('xdotool', ['search', '--sync', '--onlyvisible', '--name', '^Conformance$'], { timeout: 10000 }).toString().trim().split('\n')[0]
+			execFileSync('xdotool', ['mousemove', '--window', id, '100', '100', 'keydown', 'shift', 'click', '1', 'keyup', 'shift'], { timeout: 10000 })
+			return true
+		} catch {
+			return false
+		}
+	}
 
 	const links = 'particle://app/links.html'
 	await request('webview.navigate', { windowId, url: links })
 	await waitEvent((m) => m.event === 'webview.loaded' && m.params.url === links)
 	await sleep(500)
-	const click = { x: 100, y: 100, button: 'left', clickCount: 1, modifiers: 8 }
-	await devtools(links, [
-		['Input.dispatchMouseEvent', { type: 'mousePressed', ...click }],
-		['Input.dispatchMouseEvent', { type: 'mouseReleased', ...click }],
-	])
-	await sleep(1500)
-	const clicked = await strayPages()
-	report(clicked.length === 0, 'a modified click on a link opens no window of its own', clicked.join(', '))
+	const name = 'a modified click on a link opens no window of its own'
+	if (!(await shiftClick(links))) {
+		report(null, name, 'no DevTools endpoint and no xdotool to click with')
+	} else {
+		await sleep(1500)
+		const clicked = await strayPages()
+		// The page saw the click, so the check is not passing for nothing.
+		const seen = messages.some((m) => m.event === 'ipc.message' && m.params.channel === 'seen')
+		report(seen && clicked.length === 0, name, seen ? clicked.join(', ') : 'the click did not reach the page')
+	}
 
 	const second = spawn(hostExe, [...hostArgs, ...extra, `${foreign}relaunch`], { stdio: 'ignore' })
 	await Promise.race([new Promise((r) => second.on('exit', r)), sleep(10000)])
@@ -532,8 +558,9 @@ try {
 		const got = await evaluate(boxedUrl, `JSON.stringify(window.got)`)
 		report(got.value === '[]', 'a sandboxed document from an allowed origin receives no ipc.send', got.value ?? got.error)
 
-		if (host.caps().includes('devtools')) await windowChecks(windowId)
-		else report(null, 'modified clicks and relaunches open no windows', 'host has no devtools capability to list its pages')
+		const listable = host.caps().includes('test-hooks') && (await request('test.pages')).result?.pages
+		if (host.caps().includes('devtools') || listable) await windowChecks(windowId, host.caps().includes('devtools'))
+		else report(null, 'modified clicks and relaunches open no windows', 'host can list its pages neither through DevTools nor with test.pages')
 	} else {
 		report(null, 'page bridge, particle:// and origin checks', 'host has neither test-hooks nor devtools')
 	}

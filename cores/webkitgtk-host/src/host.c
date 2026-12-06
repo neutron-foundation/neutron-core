@@ -26,6 +26,7 @@ static struct {
   GPtrArray *allowed_origins;  // char*, always includes particle://app
   gboolean test_hooks;
   gboolean no_sandbox;
+  int debug_port;    // WebKit's Web Inspector on 127.0.0.1, or 0
 } settings;
 
 // Origin of a URL as "scheme://host[:port]", or NULL when it has none.
@@ -437,7 +438,7 @@ static Window *create_window(const char *url, const char *title, int width, int 
 
   WebKitSettings *view_settings = webkit_settings_new();
   webkit_settings_set_javascript_can_open_windows_automatically(view_settings, FALSE);
-  webkit_settings_set_enable_developer_extras(view_settings, FALSE);
+  webkit_settings_set_enable_developer_extras(view_settings, settings.debug_port != 0);
 
   w->view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", web_context,
                                          "network-session", network_session,
@@ -1335,6 +1336,37 @@ static void handle_request(gint64 id, const char *method, JsonObject *p) {
     g_free(error);
     return;
   }
+  // Test-only: every top-level window the host has, whoever opened it, with
+  // the window ID and URL of the ones window.create made.
+  if (settings.test_hooks && !strcmp(method, "test.pages")) {
+    JsonArray *pages = json_array_new();
+    GListModel *toplevels = gtk_window_get_toplevels();
+    for (guint i = 0; i < g_list_model_get_n_items(toplevels); i++) {
+      GtkWindow *win = g_list_model_get_item(toplevels, i);
+      JsonObject *page = json_object_new();
+      char *key = g_strdup_printf("%p", (void *)win);
+      json_object_set_string_member(page, "id", key);
+      g_free(key);
+      GHashTableIter it;
+      gpointer value;
+      g_hash_table_iter_init(&it, windows);
+      while (g_hash_table_iter_next(&it, NULL, &value)) {
+        Window *w = value;
+        if (w->window == win) {
+          json_object_set_int_member(page, "windowId", w->id);
+          json_object_set_string_member(page, "url", webkit_web_view_get_uri(w->view));
+        }
+      }
+      if (!json_object_has_member(page, "url"))
+        json_object_set_string_member(page, "title", gtk_window_get_title(win) ? gtk_window_get_title(win) : "");
+      json_array_add_object_element(pages, page);
+      g_object_unref(win);
+    }
+    JsonObject *result = json_object_new();
+    json_object_set_array_member(result, "pages", pages);
+    channel_respond(id, result);
+    return;
+  }
   if (settings.test_hooks && !strcmp(method, "test.appMenu")) {
     JsonObject *result = json_object_new();
     json_object_set_array_member(result, "menu", describe_app_menu(app_menu));
@@ -1485,6 +1517,10 @@ static gboolean parse_switches(int argc, char **argv) {
       char *origin = origin_of(a + strlen("--neutron-allow-origin="));
       if (origin)
         g_ptr_array_add(settings.allowed_origins, origin);
+    } else if (g_str_has_prefix(a, "--neutron-debug-port=")) {
+      settings.debug_port = atoi(a + strlen("--neutron-debug-port="));
+      if (settings.debug_port <= 0 || settings.debug_port > 65535)
+        settings.debug_port = 0;
     } else if (!strcmp(a, "--neutron-test-hooks"))
       settings.test_hooks = TRUE;
     else if (!strcmp(a, "--no-sandbox"))
@@ -1532,6 +1568,13 @@ int main(int argc, char **argv) {
   // --no-sandbox only where they are unavailable, as for the Chromium core.
   if (settings.no_sandbox)
     g_setenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1", TRUE);
+  // The debug port serves WebKit's Web Inspector, which any browser opens;
+  // it speaks WebKit's inspector protocol, not Chromium's DevTools protocol.
+  if (settings.debug_port) {
+    char *server = g_strdup_printf("127.0.0.1:%d", settings.debug_port);
+    g_setenv("WEBKIT_INSPECTOR_HTTP_SERVER", server, TRUE);
+    g_free(server);
+  }
   gtk_init();
 
   char *data_dir = g_build_filename(settings.profile, "data", NULL);
@@ -1562,6 +1605,8 @@ int main(int argc, char **argv) {
   const char *names[] = {"window", "webview", "ipc", "dialog", "menu", "app-menu"};
   for (size_t i = 0; i < G_N_ELEMENTS(names); i++)
     json_array_add_string_element(caps, names[i]);
+  if (settings.debug_port)
+    json_array_add_string_element(caps, "inspector");
   if (settings.test_hooks)
     json_array_add_string_element(caps, "test-hooks");
   char *version = g_strdup_printf("%u.%u.%u", webkit_get_major_version(),
