@@ -146,6 +146,12 @@ static void send_message(JsonObject *message) {
   char *json = json_to_string(node, FALSE);
   length = strlen(json);
   json_node_unref(node);
+  // A frame over the limit would end the controller's channel; drop it.
+  if (length > MAX_FRAME) {
+    g_printerr("neutron: dropping a %zu-byte message over the frame limit\n", (size_t)length);
+    g_free(json);
+    return;
+  }
   guint32 size = (guint32)length;
   char header[4] = {(char)(size & 0xff), (char)((size >> 8) & 0xff), (char)((size >> 16) & 0xff),
                     (char)(size >> 24)};

@@ -127,16 +127,6 @@ static void finish_not_found(WebKitURISchemeRequest *request) {
 
 static void on_particle_request(WebKitURISchemeRequest *request, gpointer data) {
   (void)data;
-  // Serve only the particle's own pages: the view's URI is already the
-  // target when a navigation to particle://app starts, so this refuses the
-  // scripts, frames, and fetches of any other page in the view.
-  char *viewing = origin_of(webkit_web_view_get_uri(webkit_uri_scheme_request_get_web_view(request)));
-  gboolean own = viewing && !strcmp(viewing, PARTICLE_ORIGIN);
-  g_free(viewing);
-  if (!own) {
-    finish_not_found(request);
-    return;
-  }
   GUri *uri = g_uri_parse(webkit_uri_scheme_request_get_uri(request), G_URI_FLAGS_ENCODED, NULL);
   if (!uri || !settings.content || g_strcmp0(g_uri_get_host(uri), "app") != 0) {
     if (uri)
@@ -262,6 +252,32 @@ static void on_invoke_response(JsonObject *response, gpointer data) {
 // cannot send the controller a frame over the protocol's 16 MB limit.
 #define MAX_BRIDGE_REQUEST (8u * 1024 * 1024)
 #define MAX_DEPTH 64
+// Room for the frame's envelope under the protocol's 16 MB limit.
+#define MAX_BRIDGE_FRAME (16u * 1024 * 1024 - 4096)
+
+// Nesting depth of JSON text, counting brackets outside strings and
+// stopping past limit. Checked before parsing, since json-glib parses
+// recursively and a page could crash the host with deep enough nesting.
+static int text_depth(const char *text, int limit) {
+  int depth = 0, deepest = 0;
+  gboolean in_string = FALSE;
+  for (const char *c = text; *c && deepest <= limit; c++) {
+    if (in_string) {
+      if (*c == '\\' && c[1])
+        c++;
+      else if (*c == '"')
+        in_string = FALSE;
+    } else if (*c == '"') {
+      in_string = TRUE;
+    } else if (*c == '[' || *c == '{') {
+      depth++;
+      deepest = MAX(deepest, depth);
+    } else if (*c == ']' || *c == '}') {
+      depth--;
+    }
+  }
+  return deepest;
+}
 
 static int json_depth(JsonNode *node, int limit) {
   if (limit < 0)
@@ -269,15 +285,19 @@ static int json_depth(JsonNode *node, int limit) {
   int deepest = 0;
   if (JSON_NODE_HOLDS_OBJECT(node)) {
     GList *members = json_object_get_values(json_node_get_object(node));
-    for (GList *l = members; l && deepest <= limit; l = l->next)
-      deepest = MAX(deepest, json_depth(l->data, limit - 1));
+    for (GList *l = members; l && deepest <= limit; l = l->next) {
+      int d = json_depth(l->data, limit - 1);  // not inside MAX, which evaluates it twice
+      deepest = MAX(deepest, d);
+    }
     g_list_free(members);
     return deepest + 1;
   }
   if (JSON_NODE_HOLDS_ARRAY(node)) {
     JsonArray *a = json_node_get_array(node);
-    for (guint i = 0; i < json_array_get_length(a) && deepest <= limit; i++)
-      deepest = MAX(deepest, json_depth(json_array_get_element(a, i), limit - 1));
+    for (guint i = 0; i < json_array_get_length(a) && deepest <= limit; i++) {
+      int d = json_depth(json_array_get_element(a, i), limit - 1);
+      deepest = MAX(deepest, d);
+    }
     return deepest + 1;
   }
   return 0;
@@ -302,6 +322,11 @@ static gboolean on_script_message(WebKitUserContentManager *manager,
   if (strlen(text) > MAX_BRIDGE_REQUEST) {
     g_free(text);
     webkit_script_message_reply_return_error_message(reply, "request too large");
+    return TRUE;
+  }
+  if (text_depth(text, MAX_DEPTH) > MAX_DEPTH) {
+    g_free(text);
+    webkit_script_message_reply_return_error_message(reply, "bad request");
     return TRUE;
   }
   JsonNode *root = parse_json(text);
@@ -333,6 +358,18 @@ static gboolean on_script_message(WebKitUserContentManager *manager,
   json_object_set_string_member(params, "origin", origin);
   g_free(origin);
   json_node_unref(root);
+  // Serializing escapes characters, so a request under the cap can still
+  // make a frame over the protocol's limit, which would end the particle.
+  JsonNode *sized = json_node_init_object(json_node_alloc(), params);
+  char *serialized = json_to_string(sized, FALSE);
+  gboolean too_large = strlen(serialized) > MAX_BRIDGE_FRAME;
+  g_free(serialized);
+  json_node_unref(sized);
+  if (too_large) {
+    json_object_unref(params);
+    webkit_script_message_reply_return_error_message(reply, "request too large");
+    return TRUE;
+  }
 
   if (is_send) {
     channel_event("ipc.message", params);
@@ -1400,10 +1437,12 @@ static void handle_request(gint64 id, const char *method, JsonObject *p) {
                              payload ? json_node_copy(payload) : json_node_init_null(json_node_alloc()));
       JsonNode *node = json_node_init_object(json_node_alloc(), message);
       char *json = json_to_string(node, FALSE);
+      char *token_json = json_string_literal(bridge_token);
       char *script = g_strdup_printf(
-          "window.__neutronDeliver && window.__neutronDeliver(%s)", json);
+          "window['__neutronDeliver_' + %s] && window['__neutronDeliver_' + %s](%s)", token_json, token_json, json);
       webkit_web_view_evaluate_javascript(w->view, script, -1, NULL, NULL, NULL, NULL, NULL);
       g_free(script);
+      g_free(token_json);
       g_free(json);
       json_node_unref(node);
       json_object_unref(message);
@@ -1509,6 +1548,11 @@ int main(int argc, char **argv) {
   WebKitSecurityManager *security = webkit_web_context_get_security_manager(web_context);
   webkit_security_manager_register_uri_scheme_as_secure(security, "particle");
   webkit_security_manager_register_uri_scheme_as_cors_enabled(security, "particle");
+  // Only particle:// pages may load, frame, or run particle:// resources, as
+  // CEF's CEF_SCHEME_OPTION_DISPLAY_ISOLATED does in the Chromium host: no
+  // foreign page, nor a foreign frame inside a particle page, gets a
+  // particle document that could reach the bridge of the page above it.
+  webkit_security_manager_register_uri_scheme_as_display_isolated(security, "particle");
 
   build_bridge_script();
   windows = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);

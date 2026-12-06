@@ -18,7 +18,9 @@
       (r) => (r === '' || r == null ? undefined : JSON.parse(r)),
       (e) => { throw new Error(typeof e === 'string' ? e : (e && e.message) || String(e)); },
     );
-  Object.defineProperty(window, '__neutronDeliver', {
+  // Named with the token: a document the bridge skipped, such as a
+  // sandboxed one on an allowed URL, cannot define it to receive pushes.
+  Object.defineProperty(window, '__neutronDeliver_' + token, {
     value: (m) => {
       for (const l of [...(listeners.get(m.channel) || [])]) {
         try { l(m.payload); } catch (e) { setTimeout(() => { throw e; }); }

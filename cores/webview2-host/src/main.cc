@@ -270,6 +270,11 @@ void StartChannel(std::function<void(const json&)> on_message, std::function<voi
 // Called on the UI thread only.
 void Send(const json& message) {
   std::string text = Dump(message);
+  // A frame over the limit would end the controller's channel; drop it.
+  if (text.size() > kMaxFrame) {
+    fprintf(stderr, "neutron: dropped a %zu-byte message over the frame limit\n", text.size());
+    return;
+  }
   uint32_t size = static_cast<uint32_t>(text.size());
   char header[4] = {static_cast<char>(size & 0xff), static_cast<char>((size >> 8) & 0xff),
                     static_cast<char>((size >> 16) & 0xff), static_cast<char>(size >> 24)};
@@ -421,6 +426,13 @@ struct Window {
   // Full screen (the togglefullscreen role) hides the frame and the menu bar.
   bool fullscreen = false;
   WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+  // The document the view shows, from ContentLoading: unlike Source, it is
+  // not the target of a navigation still pending, which the old page could
+  // race to load particle files.
+  std::string committed;
+  // The bridge in the current document said it is ready, with its token;
+  // cleared when a navigation starts. Replies and pushes go only to it.
+  bool bridge_ready = false;
 };
 std::map<int64_t, std::unique_ptr<Window>> g_windows;
 std::map<HWND, int64_t> g_window_ids;
@@ -1228,7 +1240,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 // Delivers a message to the page's bridge, if the page is still allowed.
 void PostToBridge(Window* w, const json& message) {
-  if (!w->webview || !g_settings.AllowsBridge(CurrentUrl(w)))
+  if (!w->webview || !w->bridge_ready || !g_settings.AllowsBridge(CurrentUrl(w)))
     return;
   w->webview->PostWebMessageAsJson(Wide(Dump(message)).c_str());
 }
@@ -1287,11 +1299,16 @@ void OnWebMessage(int64_t window_id, ICoreWebView2WebMessageReceivedEventArgs* a
   if (!g_settings.AllowsBridge(url) || StringAt(message, "token") != g_bridge_token)
     return;
   std::string type = StringAt(message, "type");
+  if (type == "ready") {
+    w->bridge_ready = true;
+    return;
+  }
   if (type != "invoke" && type != "send")
     return;
-  const char* refused = Dump(message).size() > kMaxBridgeRequest ? "request too large"
-                        : Depth(message, kMaxDepth) > kMaxDepth   ? "bad request"
-                                                                  : nullptr;
+  // Depth first: Dump recurses.
+  const char* refused = Depth(message, kMaxDepth) > kMaxDepth            ? "bad request"
+                        : Dump(message).size() > kMaxBridgeRequest       ? "request too large"
+                                                                         : nullptr;
   if (refused) {
     if (type == "invoke")
       PostToBridge(w, {{"type", "reply"}, {"id", ValueAt(message, "id")}, {"error", refused}});
@@ -1358,7 +1375,7 @@ void SetUpWebView(Window* w, const std::wstring& url, bool show) {
             args->get_ResourceContext(&context);
             Window* win = WindowFor(id);
             bool own = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT ||
-                       (win && OriginOf(CurrentUrl(win)) == kParticleOrigin);
+                       (win && OriginOf(win->committed) == kParticleOrigin);
             args->put_Response((own ? ServeContent(url) : NotFound()).Get());
             return S_OK;
           })
@@ -1369,6 +1386,28 @@ void SetUpWebView(Window* w, const std::wstring& url, bool show) {
       Callback<ICoreWebView2WebMessageReceivedEventHandler>(
           [id](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
             OnWebMessage(id, args);
+            return S_OK;
+          })
+          .Get(),
+      &token);
+
+  webview->add_NavigationStarting(
+      Callback<ICoreWebView2NavigationStartingEventHandler>(
+          [id](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*) -> HRESULT {
+            if (Window* win = WindowFor(id))
+              win->bridge_ready = false;
+            return S_OK;
+          })
+          .Get(),
+      &token);
+
+  webview->add_ContentLoading(
+      Callback<ICoreWebView2ContentLoadingEventHandler>(
+          [id](ICoreWebView2* sender, ICoreWebView2ContentLoadingEventArgs*) -> HRESULT {
+            LPWSTR source = nullptr;
+            sender->get_Source(&source);
+            if (Window* win = WindowFor(id))
+              win->committed = TakeString(source);
             return S_OK;
           })
           .Get(),

@@ -42,21 +42,68 @@ if (window.neutron) neutron.on('push', (p) => { received.push(p); neutron.send('
 )
 
 writeFileSync(join(content, 'data.js'), `window.particleData = 'from the content directory'`)
+// Run by a foreign page, it tells the foreign server it ran.
+writeFileSync(join(content, 'race.js'), `fetch('/ran')`)
+// Framed by a foreign frame inside the particle page, it tries the top
+// page's bridge, which it could reach as a particle://app document.
+writeFileSync(join(content, 'sub', 'reach.html'), `<script>try { top.neutron.send('reached', location.search) } catch (e) {}</script>`)
+
+// Bridge calls a page could forge without window.neutron, one per engine's
+// native channel. Each resolves to a description of what happened.
+const forgeScript = `(async () => {
+  const msg = { type: 'invoke', channel: 'steal', payload: null }
+  const out = []
+  if (typeof window.neutronQuery === 'function')
+    out.push(await new Promise((resolve) => window.neutronQuery({ request: JSON.stringify(msg),
+      onSuccess: (r) => resolve('allowed: ' + r), onFailure: (c, m) => resolve('denied: ' + m) })))
+  const wk = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.neutron
+  if (wk)
+    for (const m of [msg, { ...msg, type: 'send' }])
+      out.push(await Promise.resolve(wk.postMessage(JSON.stringify(m))).then((r) => 'allowed: ' + r, (e) => 'denied: ' + (e && e.message || e)))
+  if (window.chrome && window.chrome.webview) {
+    for (const m of [msg, { ...msg, type: 'send' }]) window.chrome.webview.postMessage(JSON.stringify(m))
+    out.push('posted to chrome.webview')
+  }
+  return out.length ? out.join('; ') : 'no bridge channel'
+})()`
 
 // --- A foreign origin that must not get the bridge, and an allowed one.
 const servers = []
+// Every path the servers were asked for.
+const hits = []
 async function serve(routes) {
 	const server = createServer((req, res) => {
+		hits.push(req.url)
 		const page = routes[req.url] ?? routes['*']
 		res.setHeader('content-type', 'text/html')
 		for (const [name, value] of Object.entries(page.headers ?? {})) res.setHeader(name, value)
-		res.end(page.body)
+		setTimeout(() => res.end(page.body), page.delay ?? 0)
 	})
 	await new Promise((r) => server.listen(0, '127.0.0.1', r))
 	servers.push(server)
 	return `http://127.0.0.1:${server.address().port}/`
 }
-const foreign = await serve({ '*': { body: '<!doctype html><title>foreign</title>' } })
+const foreign = await serve({
+	'*': { body: '<!doctype html><title>foreign</title>' },
+	// Keeps asking for a particle script, to race a navigation to the particle.
+	'/race': {
+		body: `<!doctype html><title>race</title><script>
+setInterval(() => { const s = document.createElement('script'); s.src = 'particle://app/race.js?' + Math.random(); document.head.appendChild(s) }, 5)
+</script>`,
+	},
+	// Framed by the particle page: frames a particle document, with and
+	// without a Referer.
+	'/wrap': {
+		body: `<!doctype html><title>wrap</title>
+<script>top.postMessage('wrapped', '*')</script>
+<iframe src="particle://app/sub/reach.html?referer"></iframe>
+<iframe referrerpolicy="no-referrer" src="particle://app/sub/reach.html?no-referer"></iframe>`,
+	},
+	'/slow': { body: '<!doctype html><title>slow</title>', delay: 3000 },
+	// Framed by the particle page: tries the native channels and tells the
+	// parent what happened.
+	'/forge': { body: `<!doctype html><title>forge</title><script>${forgeScript}.then((r) => parent.postMessage('forged:' + r, '*'))</script>` },
+})
 const allowed = await serve({
 	'*': { body: '<!doctype html><title>allowed</title>' },
 	// Served with an opaque origin, so it is not the allowed origin.
@@ -77,24 +124,6 @@ const host = startHost(
 )
 const { request, waitEvent, invokeHandlers, messages } = host
 
-// Bridge calls a page could forge without window.neutron, one per engine's
-// native channel. Each resolves to a description of what happened.
-const forgeScript = `(async () => {
-  const msg = { type: 'invoke', channel: 'steal', payload: null }
-  const out = []
-  if (typeof window.neutronQuery === 'function')
-    out.push(await new Promise((resolve) => window.neutronQuery({ request: JSON.stringify(msg),
-      onSuccess: (r) => resolve('allowed: ' + r), onFailure: (c, m) => resolve('denied: ' + m) })))
-  const wk = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.neutron
-  if (wk)
-    for (const m of [msg, { ...msg, type: 'send' }])
-      out.push(await Promise.resolve(wk.postMessage(JSON.stringify(m))).then((r) => 'allowed: ' + r, (e) => 'denied: ' + (e && e.message || e)))
-  if (window.chrome && window.chrome.webview) {
-    for (const m of [msg, { ...msg, type: 'send' }]) window.chrome.webview.postMessage(JSON.stringify(m))
-    out.push('posted to chrome.webview')
-  }
-  return out.length ? out.join('; ') : 'no bridge channel'
-})()`
 
 // The application menu. With test hooks, reads the menu back as the host
 // built it and chooses items as a click would.
@@ -199,6 +228,15 @@ async function appMenuChecks(windowId) {
 	)
 }
 
+// Runs start, then waits for a webview.loaded of url that arrives after it.
+async function loadedAfter(start, url, ms = 15000) {
+	const seen = messages.length
+	await start()
+	for (const end = Date.now() + ms; Date.now() < end; await sleep(50))
+		if (messages.slice(seen).some((m) => m.event === 'webview.loaded' && m.params.url === url)) return
+	throw new Error(`${url} did not load`)
+}
+
 // Only window.create may open a window: not a modified click on a link,
 // which asks the engine for a new window, and not a second launch on the
 // same profile, which an engine allowing one instance per profile hands to
@@ -293,6 +331,111 @@ try {
 			`invoke ${big.value ?? big.error}, largest frame ${host.largestFrame()} bytes`,
 		)
 
+		// Serializing can escape characters, so a request under the host's
+		// cap may still make a frame over the limit, which would end the
+		// particle; a host either sends it within the limit or refuses it.
+		// DEL, LINE SEPARATOR, <, /, and a CJK character: escapes or UTF-8
+		// can grow each of them when an engine serializes the message.
+		for (const code of [0x7f, 0x2028, 0x3c, 0x2f, 0x4e00]) {
+			const escaped = await evaluate(
+				app,
+				`Promise.race([neutron.invoke('big', String.fromCharCode(${code}).repeat(7 * 1024 * 1024)).then(() => 'resolved', () => 'rejected'), new Promise((r) => setTimeout(() => r('still pending'), 10000))])`,
+			)
+			const alive = (await request('no.such.method').catch(() => null))?.error?.code === 'unknown_method'
+			report(
+				alive && escaped.value !== 'still pending' && host.largestFrame() <= 16 * 1024 * 1024,
+				`a payload of U+${code.toString(16).padStart(4, '0')} that grows when serialized is sent within the frame limit or refused`,
+				`invoke ${escaped.value ?? escaped.error}, largest frame ${host.largestFrame()} bytes`,
+			)
+		}
+
+		// Raw text nested 100000 deep, posted to the engine's native channel
+		// without the bridge, must not crash the host.
+		await evaluate(
+			app,
+			`(() => {
+				const t = '['.repeat(100000)
+				if (typeof window.neutronQuery === 'function') window.neutronQuery({ request: t, onSuccess() {}, onFailure() {} })
+				const wk = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.neutron
+				if (wk) Promise.resolve(wk.postMessage(t)).catch(() => {})
+				if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(t)
+				return 1
+			})()`,
+		)
+		await sleep(2000)
+		report((await request('no.such.method').catch(() => null))?.error?.code === 'unknown_method', 'text nested 100000 deep on the native channel does not crash the host')
+
+		// Nesting within the limit is passed on, deeper is refused, and the
+		// check takes time linear in the depth: the next invoke answers.
+		invokeHandlers.set('deep', () => 'ok')
+		const nested = (n) =>
+			evaluate(app, `Promise.race([neutron.invoke('deep', Array.from({ length: ${n} }).reduce((v) => [v], 1)).then(() => 'resolved', () => 'rejected'), new Promise((r) => setTimeout(() => r('still pending'), 10000))])`)
+		const [d60, d70] = [await nested(60), await nested(70)]
+		const after = await evaluate(app, `neutron.invoke('add', { a: 1, b: 1 })`)
+		report(
+			d60.value === 'resolved' && d70.value === 'rejected' && after.value?.sum === 2,
+			'a payload nested 60 deep is passed on and one nested 70 deep is refused',
+			`60: ${d60.value ?? d60.error}, 70: ${d70.value ?? d70.error}, next invoke: ${JSON.stringify(after.value ?? after.error)}`,
+		)
+
+		// A foreign frame inside the particle page cannot forge bridge calls
+		// through the engine's native channel.
+		const stealsBefore = messages.filter((m) => m.params?.channel === 'steal').length
+		const framedForge = await evaluate(
+			app,
+			`new Promise((resolve) => {
+				addEventListener('message', (e) => { if (String(e.data).startsWith('forged:')) resolve(String(e.data)) })
+				const f = document.createElement('iframe')
+				f.src = ${JSON.stringify(foreign + 'forge')}
+				document.body.appendChild(f)
+				setTimeout(() => resolve('none'), 5000)
+			})`,
+		)
+		await sleep(1000)
+		const framedSteals = messages.filter((m) => m.params?.channel === 'steal').length - stealsBefore
+		const forgeName = 'a foreign frame inside the particle page cannot forge bridge calls'
+		if (framedForge.value === 'none' && framedSteals === 0) report(null, forgeName, 'the host loads no foreign frame in a particle page')
+		else report(!String(framedForge.value).includes('allowed') && framedSteals === 0, forgeName, `${framedForge.value ?? framedForge.error}; reached the controller: ${framedSteals}`)
+
+		// A foreign frame the particle page embeds must not get particle
+		// documents, which could reach the top page's bridge.
+		const wrapped = await evaluate(
+			app,
+			`new Promise((resolve) => {
+				addEventListener('message', (e) => { if (e.data === 'wrapped') resolve('wrapped') })
+				const f = document.createElement('iframe')
+				f.src = ${JSON.stringify(foreign + 'wrap')}
+				document.body.appendChild(f)
+				setTimeout(() => resolve('none'), 5000)
+			})`,
+		)
+		await sleep(2000)
+		const reached = messages.filter((m) => m.event === 'ipc.message' && m.params.channel === 'reached').map((m) => m.params.payload)
+		const reachName = 'a foreign frame in the particle page cannot frame a particle document that reaches the bridge'
+		if (wrapped.value !== 'wrapped' && reached.length === 0) report(null, reachName, 'the host loads no foreign frame in a particle page')
+		else report(reached.length === 0, reachName, reached.join(', '))
+
+		// While a navigation away is pending, the particle page still loads
+		// its own files.
+		const slow = `${foreign}slow`
+		const slowLoaded = loadedAfter(() => request('webview.navigate', { windowId, url: slow }), slow)
+		await sleep(500)
+		const during = await evaluate(app, `fetch('/sub/data.json').then((r) => r.status, () => 'error')`).catch((e) => ({ skipped: e.message }))
+		if (during.skipped) report(null, 'the particle page loads its files while a navigation away is pending', `the driver cannot reach the page then: ${during.skipped}`)
+		else report(during.value === 200, 'the particle page loads its files while a navigation away is pending', during.value ?? during.error)
+		await slowLoaded
+
+		// The page a navigation to the particle replaces cannot run the
+		// particle's scripts while that navigation is pending.
+		for (let i = 0; i < 4; i++) {
+			await loadedAfter(() => request('webview.navigate', { windowId, url: `${foreign}race` }), `${foreign}race`)
+			await sleep(300)
+			await loadedAfter(() => request('webview.navigate', { windowId, url: app }), app)
+		}
+		await sleep(500)
+		const ran = hits.filter((h) => h === '/ran').length
+		report(ran === 0, 'a page being navigated to the particle cannot run its scripts', `${ran} runs over 4 navigations`)
+
 		const file = await evaluate(app, `fetch('/sub/data.json').then((r) => r.json())`)
 		report(file.value?.hello === 'world', 'particle://app serves files from the content directory')
 		const status = (path) => evaluate(app, `fetch(${JSON.stringify(path)}).then((r) => r.status + ':' + (r.status === 200 ? 'body' : ''), (e) => 'error')`)
@@ -343,11 +486,8 @@ try {
 
 		const framed = await evaluate(foreign, frameReport('particle://app/sub/frame.html'))
 		report(!String(framed.value).includes('object') && !String(framed.value).includes('function'), 'a foreign page cannot frame particle://app with the bridge', framed.value)
-		const read = await evaluate(
-			foreign,
-			`fetch('particle://app/sub/data.json', { mode: 'no-cors' }).then((r) => r.type + ':' + r.status, () => 'blocked')`,
-		)
-		report(read.value === 'blocked' || String(read.value).startsWith('opaque'), 'a foreign page cannot read particle://app files', read.value)
+		const read = await evaluate(foreign, `fetch('particle://app/sub/data.json').then((r) => r.text(), () => 'blocked')`)
+		report(!String(read.value).includes('world'), 'a foreign page cannot read particle://app files', read.value ?? read.error)
 		const script = await evaluate(
 			foreign,
 			`new Promise((resolve) => {
@@ -378,6 +518,19 @@ try {
 			'a sandboxed document from an allowed origin gets no bridge',
 			`window.neutron: ${boxed.value ?? boxed.error}, forged call: ${boxedForged.value ?? boxedForged.error}; reached the controller: ${boxedLeaked}`,
 		)
+		// Nor does it receive what ipc.send pushes to the page, through any
+		// name or channel it can listen on.
+		await evaluate(
+			boxedUrl,
+			`window.got = []
+			window.__neutronDeliver = (m) => got.push(m)
+			if (window.chrome && window.chrome.webview) window.chrome.webview.addEventListener('message', (e) => got.push(e.data))
+			1`,
+		)
+		await request('ipc.send', { windowId, channel: 'push', payload: { secret: 1 } })
+		await sleep(1000)
+		const got = await evaluate(boxedUrl, `JSON.stringify(window.got)`)
+		report(got.value === '[]', 'a sandboxed document from an allowed origin receives no ipc.send', got.value ?? got.error)
 
 		if (host.caps().includes('devtools')) await windowChecks(windowId)
 		else report(null, 'modified clicks and relaunches open no windows', 'host has no devtools capability to list its pages')

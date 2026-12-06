@@ -40,6 +40,8 @@ constexpr int kProtocolVersion = 1;
 constexpr size_t kMaxBridgeRequest = 8u * 1024 * 1024;
 // serde_json, on the controller side, refuses JSON nested deeper than 128.
 constexpr int kMaxDepth = 64;
+// Room for the frame's envelope under the protocol's 16 MB limit.
+constexpr size_t kMaxBridgeFrame = 16u * 1024 * 1024 - 4096;
 
 int Depth(CefRefPtr<CefValue> v, int limit) {
   if (limit < 0)
@@ -253,8 +255,9 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
                bool persistent,
                CefRefPtr<Callback> callback) override {
     // The origin check is the security boundary: the query function exists
-    // in every frame, so pages that never got window.neutron can still call it.
-    // Every ancestor must be allowed too, so a foreign page cannot frame
+    // only in frames whose URL is allowed, but a page can navigate a frame
+    // after it got the function, so check again here. Every ancestor must be
+    // allowed too, so a foreign page cannot frame
     // particle://app and drive the bridge through it.
     std::string url = frame->GetURL().ToString();
     for (CefRefPtr<CefFrame> f = frame; f; f = f->GetParent()) {
@@ -290,6 +293,16 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
     params->SetValue("payload", message->HasKey("payload") ? message->GetValue("payload")
                                                           : CefValue::Create());
     params->SetString("origin", OriginOf(url));
+    // The request cap counts UTF-16 units, and serializing escapes some
+    // characters (such as U+2028) to six bytes, so the frame can still be
+    // over the protocol's limit; the channel would drop it, leaving an
+    // invoke unanswered.
+    CefRefPtr<CefValue> sized = CefValue::Create();
+    sized->SetDictionary(params);
+    if (ToJSON(sized).size() > kMaxBridgeFrame) {
+      callback->Failure(413, "request too large");
+      return true;
+    }
 
     if (type == "send") {
       Channel::Get()->Event("ipc.message", params);

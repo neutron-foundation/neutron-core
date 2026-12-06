@@ -73,6 +73,26 @@ func formatOrigin(scheme: String, host: String, port: Int?) -> String? {
   return port.map { "\(scheme)://\(host):\($0)" } ?? "\(scheme)://\(host)"
 }
 
+// Nesting depth of JSON text, counting brackets outside strings and
+// stopping past limit.
+func textDepth(_ text: String, limit: Int) -> Int {
+  var depth = 0, deepest = 0, inString = false, escaped = false
+  for b in text.utf8 {
+    if deepest > limit { break }
+    if inString {
+      if escaped { escaped = false } else if b == 92 { escaped = true } else if b == 34 { inString = false }
+    } else if b == 34 {
+      inString = true
+    } else if b == 91 || b == 123 {
+      depth += 1
+      deepest = max(deepest, depth)
+    } else if b == 93 || b == 125 {
+      depth -= 1
+    }
+  }
+  return deepest
+}
+
 // Nesting depth of a parsed JSON value, counting up to limit + 1.
 func jsonDepth(_ value: Any, limit: Int) -> Int {
   if limit < 0 { return 1 }
@@ -205,6 +225,11 @@ final class Channel: @unchecked Sendable {
 
   func send(_ message: [String: Any]) {
     guard let body = try? JSONSerialization.data(withJSONObject: message) else { return }
+    // A frame over the limit would end the controller's channel; drop it.
+    if body.count > 16 * 1024 * 1024 {
+      FileHandle.standardError.write(Data("neutron: dropped a \(body.count)-byte message over the frame limit\n".utf8))
+      return
+    }
     var size = UInt32(body.count).littleEndian
     var frame = Data(bytes: &size, count: 4)
     frame.append(body)
@@ -313,6 +338,7 @@ final class Host {
   let schemeHandler: ContentSchemeHandler
   let bridgeToken: String
   let bridgeScript: WKUserScript
+  let frameGuardScript: WKUserScript
   var windows: [Int: WindowEntry] = [:]
   var nextWindow = 1
   var nextRequest = 1
@@ -338,6 +364,18 @@ final class Host {
       .replacingOccurrences(of: "__ALLOWED__", with: jsonText(settings.allowedOrigins))
     bridgeScript = WKUserScript(
       source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page)
+    // A particle document is same-origin with a particle page above it, so
+    // it could use that page's window.neutron; one framed below a frame that
+    // is not allowed stops before its scripts run.
+    frameGuardScript = WKUserScript(
+      source: """
+        (function (allowed) {
+          if (window === window.top || location.origin !== 'particle://app') return;
+          if (Array.from(location.ancestorOrigins || []).some((o) => !allowed.includes(o))) {
+            window.stop(); document.open(); document.close();
+          }
+        })(\(jsonText(settings.allowedOrigins)));
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
   }
 
   // A stable UUID per particle ID: the first 16 bytes of its SHA-256, marked
@@ -513,7 +551,7 @@ final class Host {
       if settings.allows(origin: originOf(view.url)) {
         let message: [String: Any] = ["channel": p["channel"] as? String ?? "", "payload": p["payload"] ?? NSNull()]
         view.evaluateJavaScript(
-          "window.__neutronDeliver && window.__neutronDeliver(\(jsonText(message)))", completionHandler: nil)
+          "window['__neutronDeliver_' + \(jsonText(bridgeToken))] && window['__neutronDeliver_' + \(jsonText(bridgeToken))](\(jsonText(message)))", completionHandler: nil)
       }
       channel.respond(id)
     case "dialog.openFile":
@@ -582,6 +620,7 @@ final class WindowEntry: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
     config.setURLSchemeHandler(host.schemeHandler, forURLScheme: "particle")
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
     config.userContentController.addUserScript(host.bridgeScript)
+    config.userContentController.addUserScript(host.frameGuardScript)
     view = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: config)
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: width, height: height),
@@ -640,6 +679,8 @@ final class WindowEntry: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
     else { return replyHandler(nil, "denied") }
     // Kept well under the protocol's 16 MB frame limit.
     if text.utf8.count > 8 * 1024 * 1024 { return replyHandler(nil, "request too large") }
+    // Before parsing, which may recurse once per level.
+    if textDepth(text, limit: 64) > 64 { return replyHandler(nil, "bad request") }
     guard let request = parseJSON(text) as? [String: Any], jsonDepth(request, limit: 64) <= 64
     else { return replyHandler(nil, "bad request") }
     guard
@@ -651,6 +692,10 @@ final class WindowEntry: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
       "windowId": id, "channel": request["channel"] as? String ?? "",
       "payload": request["payload"] ?? NSNull(), "origin": origin ?? "",
     ]
+    // Serializing escapes some characters (such as "/"), so a request under
+    // the cap can still make a frame over the protocol's limit.
+    let serialized = (try? JSONSerialization.data(withJSONObject: params))?.count ?? Int.max
+    if serialized > 16 * 1024 * 1024 - 4096 { return replyHandler(nil, "request too large") }
     if type == "send" {
       host.channel.event("ipc.message", params)
       return replyHandler("", nil)
