@@ -473,7 +473,7 @@ static gboolean parse_accelerator(const char *text, AppItem *item, gboolean *has
       keyval = named[i].keyval;
       canonical = named[i].canonical;
     }
-  if (!keyval && key[0] == 'f' && key[1] && strspn(key + 1, "0123456789") == strlen(key + 1)) {
+  if (!keyval && key[0] == 'f' && key[1] && strlen(key) <= 3 && strspn(key + 1, "0123456789") == strlen(key + 1)) {
     int f = atoi(key + 1);
     if (f >= 1 && f <= 24)
       keyval = GDK_KEY_F1 + f - 1;
