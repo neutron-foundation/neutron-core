@@ -21,6 +21,7 @@ public static class NeutronInput {
   [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
   [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr menu, uint item, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
 }
 '@
 [NeutronInput]::SetProcessDPIAware() | Out-Null
@@ -44,11 +45,13 @@ switch ($Command) {
     'focused'
   }
   'keys' {
+    $title = New-Object System.Text.StringBuilder 256
+    [NeutronInput]::GetWindowTextW([NeutronInput]::GetForegroundWindow(), $title, 256) | Out-Null
     $keys = $Arg1.Split(',') | ForEach-Object { [byte][Convert]::ToInt32($_, 16) }
     foreach ($k in $keys) { [NeutronInput]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }
     [array]::Reverse($keys)
     foreach ($k in $keys) { [NeutronInput]::keybd_event($k, 0, 2, [UIntPtr]::Zero) }
-    'pressed'
+    "pressed in '$title'"
   }
   'clickmenu' {
     $h = Find-Particle $Arg1

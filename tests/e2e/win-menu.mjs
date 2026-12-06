@@ -39,7 +39,7 @@ const nextClick = async (count, ms = 5000) => {
 const evaluate = async (expr) => (await request('test.evaluate', { windowId, script: expr })).result?.value
 
 const VK = { CTRL: 0x11, SHIFT: 0x10, N: 0x4e, K: 0x4b, DOWN: 0x28, ENTER: 0x0d, ESC: 0x1b }
-const keys = (...vks) => input('keys', vks.map((v) => v.toString(16)).join(','))
+const keys = (...vks) => console.log(`  ${input('keys', vks.map((v) => v.toString(16)).join(','))}`)
 
 let windowId
 try {
@@ -95,7 +95,7 @@ try {
 	await sleep(500)
 	const selection = await evaluate(`const f = document.getElementById('field'); f.selectionStart + ':' + f.selectionEnd`)
 	report(selection === '0:9', 'the Select All role selects the text in the page', selection)
-	report(clicks().length === 3, 'roles are never reported as clicks', `${clicks().length} clicks`)
+	report(clicks().length === 3, 'roles are never reported as clicks', JSON.stringify(clicks().map((m) => m.params)))
 } catch (e) {
 	report(false, 'the run crashed', e.stack)
 } finally {
