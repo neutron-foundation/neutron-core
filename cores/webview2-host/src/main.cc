@@ -989,11 +989,13 @@ void RunAppCommand(int64_t window_id, UINT command) {
   Event("menu.clicked", params);
 }
 
-// Whether |vk|, with the modifiers held now, is a bound accelerator. When
-// |run| is set, its item is chosen in |hwnd| through WM_COMMAND, so it never
-// runs inside a WebView2 callback.
+// Whether |vk|, with the modifiers held when the key was pressed, is a bound
+// accelerator. When |run| is set, its item is chosen in |hwnd| through
+// WM_COMMAND, so it never runs inside a WebView2 callback. GetKeyState gives
+// the state as of the key event being handled (WebView2 keeps it in step for
+// AcceleratorKeyPressed); GetAsyncKeyState would miss modifiers already let go.
 bool MatchAccelerator(HWND hwnd, UINT vk, bool run) {
-  auto held = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+  auto held = [](int key) { return (GetKeyState(key) & 0x8000) != 0; };
   bool ctrl = held(VK_CONTROL), alt = held(VK_MENU), shift = held(VK_SHIFT);
   for (AppItem* item : g_bound) {
     if (item->accel.vk != vk || item->accel.ctrl != ctrl || item->accel.alt != alt ||
