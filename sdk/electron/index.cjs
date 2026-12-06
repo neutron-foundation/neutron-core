@@ -228,7 +228,9 @@ const app = strict(new App(), 'app')
 
 const whenReady = api.app.ready().then((info) => {
 	readyInfo = info
-	// A menu set before ready, as some apps do at load time.
+	// A menu set before ready, as some apps do at load time, or Electron's
+	// default one.
+	if (!applicationMenuSet) applicationMenu = Menu.buildFromTemplate(DEFAULT_MENU)
 	if (applicationMenu) sendApplicationMenu()
 	try {
 		app.emit('ready', makeEvent(), {})
@@ -709,27 +711,57 @@ const clipboard = strict(
 
 let nextWireId = 1
 let applicationMenu = null
+// Whether the app called Menu.setApplicationMenu; until it does, Electron
+// shows its default menu (lib/browser/default-menu.ts).
+let applicationMenuSet = false
 // Roles a popup or tray menu item can have; Neutron runs them itself.
 const POPUP_ROLES = { quit: 'Quit', close: 'Close Window' }
 // Roles the core carries out in the application menu (docs/protocol.md).
+// quit and close are not sent as roles: the shim runs them, as Electron runs
+// app.quit() and BrowserWindow.close(), so their events are emitted.
 const NATIVE_ROLES = ['about', 'hide', 'hideOthers', 'unhide', 'quit', 'undo', 'redo', 'cut', 'copy', 'paste', 'pasteAndMatchStyle', 'delete', 'selectAll', 'minimize', 'zoom', 'close', 'front', 'togglefullscreen']
+const darwin = () => process.platform === 'darwin'
+// The shim's own role items in the application menu: label and accelerator.
+const SHIM_ROLES = {
+	quit: () => (darwin() ? [`Quit ${app.getName()}`, 'CmdOrCtrl+Q'] : process.platform === 'win32' ? ['Exit', undefined] : ['Quit', 'Ctrl+Q']),
+	close: () => [darwin() ? 'Close Window' : 'Close', 'CmdOrCtrl+W'],
+}
 // Electron matches role names without regard to case.
 const nativeRole = (role) => NATIVE_ROLES.find((r) => r.toLowerCase() === String(role).toLowerCase())
 // Electron's menu roles, expanded into submenus in the application menu.
+// As in Electron's menu-item-roles.ts, less what Neutron cannot do (services,
+// speech, reload, developer tools).
 const MENU_ROLES = {
 	appmenu: () => [app.getName(), [{ role: 'about' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }]],
-	filemenu: () => ['File', [{ role: process.platform === 'darwin' ? 'close' : 'quit' }]],
-	editmenu: () => ['Edit', [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'pasteAndMatchStyle' }, { role: 'delete' }, { role: 'selectAll' }]],
+	filemenu: () => ['File', [{ role: darwin() ? 'close' : 'quit' }]],
+	editmenu: () => [
+		'Edit',
+		[
+			{ role: 'undo' },
+			{ role: 'redo' },
+			{ type: 'separator' },
+			{ role: 'cut' },
+			{ role: 'copy' },
+			{ role: 'paste' },
+			...(darwin() ? [{ role: 'pasteAndMatchStyle' }, { role: 'delete' }, { role: 'selectAll' }] : [{ role: 'delete' }, { type: 'separator' }, { role: 'selectAll' }]),
+		],
+	],
 	viewmenu: () => ['View', [{ role: 'togglefullscreen' }]],
-	windowmenu: () => ['Window', [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }]],
+	windowmenu: () => ['Window', [{ role: 'minimize' }, { role: 'zoom' }, ...(darwin() ? [{ type: 'separator' }, { role: 'front' }] : [{ role: 'close' }])]],
 }
+// Electron's default application menu, shown until the app sets one.
+const DEFAULT_MENU = [...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []), { role: 'fileMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }]
+// Electron's menu labels mark mnemonics with & (&& for a literal &); Neutron
+// shows none, so they are taken out.
+const plainLabel = (label) => String(label).replace(/&(&?)/g, '$1')
 // Labels for Electron's submenu roles when the item has no label of its own.
 const SUBMENU_ROLE_LABELS = { help: 'Help', window: 'Window', services: 'Services', recentdocuments: 'Open Recent', sharemenu: 'Share' }
 
 // The accelerator grammar of docs/protocol.md. Electron accepts more (spaces
-// around `+`, `Insert`, `numadd`, `AltGr`, ...), and the core rejects the
-// whole application menu over one key it does not know, so the shim tidies
-// what it can and leaves out the rest.
+// around `+`, `Insert`, `numadd`, `AltGr`, letters outside ASCII), and the
+// core rejects the whole application menu over one key it does not know, so
+// the shim tidies what it can and leaves out the rest. `Ctrl++` is the plus
+// key here; Electron does not accept it.
 const ACCEL_MODIFIERS = new Set(['cmd', 'command', 'ctrl', 'control', 'cmdorctrl', 'commandorcontrol', 'alt', 'option', 'shift', 'super', 'meta'])
 const ACCEL_KEYS = new Set(['enter', 'return', 'tab', 'space', 'backspace', 'delete', 'escape', 'esc', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown', 'plus', ...Array.from({ length: 24 }, (_, i) => `f${i + 1}`)])
 function wireAccelerator(value, label) {
@@ -740,7 +772,8 @@ function wireAccelerator(value, label) {
 	// `Ctrl++` and a bare `+` name the plus key.
 	if (parts.length > 1 && parts.at(-1) === '' && parts.at(-2) === '') parts = [...parts.slice(0, -2), 'Plus']
 	const key = parts.at(-1)
-	const keyOk = ([...key].length === 1 && key.trim() !== '') || ACCEL_KEYS.has(key.toLowerCase())
+	// Single characters: printable ASCII, which every host binds.
+	const keyOk = /^[!-~]$/.test(key) || ACCEL_KEYS.has(key.toLowerCase())
 	if (keyOk && parts.slice(0, -1).every((m) => ACCEL_MODIFIERS.has(m.toLowerCase()))) return parts.join('+')
 	warn(`MenuItem accelerator '${value}'${label ? ` on '${label}'` : ''} is not supported by Neutron; the item has no accelerator`)
 	return undefined
@@ -781,10 +814,16 @@ const toItem = (item) => (item instanceof MenuItem ? item : new MenuItem(item))
 function wireItems(menu, index, appMenu = false) {
 	const out = []
 	for (const item of menu.items) {
-		// In the application menu a hidden item stays, so its accelerator works,
-		// as Electron's do; hidden submenus and other menus' hidden items go.
-		if (!item.visible && (!appMenu || item.type === 'submenu' || item.type === 'separator')) continue
 		const hidden = item.visible ? {} : { visible: false }
+		if (!item.visible) {
+			if (!appMenu || item.type === 'separator') continue
+			// Off macOS, Electron keeps the accelerators of a hidden submenu's
+			// items; macOS drops them.
+			if (item.type === 'submenu') {
+				if (!darwin()) out.push(...hiddenLeaves(wireItems(item.submenu ?? new Menu(), index, true)))
+				continue
+			}
+		}
 		if (item.type === 'separator') {
 			out.push({ type: 'separator' })
 			continue
@@ -795,27 +834,25 @@ function wireItems(menu, index, appMenu = false) {
 			if (appMenu && expand) {
 				if (!item.visible) continue
 				const [label, submenu] = expand()
-				out.push({ label: item.label || label, enabled: item.enabled, submenu: wireItems(Menu.buildFromTemplate(submenu), index, true) })
+				out.push({ label: plainLabel(item.label || label), enabled: item.enabled, submenu: wireItems(Menu.buildFromTemplate(submenu), index, true) })
 				continue
 			}
-			// The quit role runs app.quit() here, so before-quit and will-quit
-			// are emitted, with Electron's label and accelerator for each OS.
-			if (appMenu && role === 'quit') {
+			if (appMenu && SHIM_ROLES[role]) {
 				index.set(item._wireId, item)
-				const darwin = process.platform === 'darwin'
-				const label = item.label || (darwin ? `Quit ${app.getName()}` : process.platform === 'win32' ? 'Exit' : 'Quit')
-				const wire = { id: item._wireId, label: String(label), enabled: item.enabled, ...hidden }
-				const fallback = darwin ? 'CmdOrCtrl+Q' : process.platform === 'win32' ? undefined : 'Ctrl+Q'
-				const accelerator = wireAccelerator(item.accelerator ?? fallback, label)
+				const [fallbackLabel, fallbackKey] = SHIM_ROLES[role]()
+				const label = plainLabel(item.label || fallbackLabel)
+				const wire = { id: item._wireId, label, enabled: item.enabled, ...hidden }
+				const accelerator = wireAccelerator(item.accelerator ?? fallbackKey, label)
 				if (accelerator !== undefined) wire.accelerator = accelerator
 				out.push(wire)
 				continue
 			}
 			if (appMenu && role) {
-				const named = { about: 'About', hide: 'Hide', quit: 'Quit' }[role]
+				if (role === 'about' && !darwin()) warn("MenuItem role 'about' is shown on macOS only in Neutron; the item is left out")
+				const named = { about: 'About', hide: 'Hide' }[role]
 				const wire = { role, enabled: item.enabled, ...hidden }
 				const label = item.label || (named && `${named} ${app.getName()}`)
-				if (label) wire.label = String(label)
+				if (label) wire.label = plainLabel(label)
 				const accelerator = wireAccelerator(item.accelerator, label)
 				if (accelerator !== undefined) wire.accelerator = accelerator
 				out.push(wire)
@@ -832,7 +869,8 @@ function wireItems(menu, index, appMenu = false) {
 		}
 		index.set(item._wireId, item)
 		const submenuRole = item.type === 'submenu' && item.role !== undefined ? String(item.role).toLowerCase() : undefined
-		const label = item.label || POPUP_ROLES[item.role] || (submenuRole && (SUBMENU_ROLE_LABELS[submenuRole] ?? MENU_ROLES[submenuRole]?.()[0])) || ''
+		let label = item.label || POPUP_ROLES[item.role] || (submenuRole && (SUBMENU_ROLE_LABELS[submenuRole] ?? MENU_ROLES[submenuRole]?.()[0])) || ''
+		if (appMenu) label = plainLabel(label)
 		const base = { label: String(label), enabled: item.enabled !== false, ...hidden }
 		if (appMenu && item.type !== 'submenu') {
 			const accelerator = wireAccelerator(item.accelerator, label)
@@ -842,12 +880,28 @@ function wireItems(menu, index, appMenu = false) {
 		else if (item.type === 'checkbox') out.push({ ...base, id: item._wireId, type: 'checkbox', checked: !!item.checked })
 		else out.push({ ...base, id: item._wireId })
 	}
+	return tidySeparators(out)
+}
+
+// The items of a hidden submenu, flattened and hidden, so that only their
+// accelerators remain.
+function hiddenLeaves(items) {
+	return items.flatMap((item) => (item.submenu ? hiddenLeaves(item.submenu) : item.type === 'separator' ? [] : [{ ...item, visible: false }]))
+}
+
+// Drops separators at the ends and next to each other, as Electron does for
+// items it leaves out.
+function tidySeparators(items) {
+	const out = []
+	for (const item of items) if (item.type !== 'separator' || (out.length && out.at(-1).type !== 'separator')) out.push(item)
+	if (out.at(-1)?.type === 'separator') out.pop()
 	return out
 }
 
 // Runs a chosen item as Electron does: click(menuItem, browserWindow, event).
 function runItem(item, checked, win) {
-	if (!item) return
+	// Electron reads enabled when the item is chosen, not when it was shown.
+	if (!item || item.enabled === false) return
 	if (checked !== undefined) item.checked = checked
 	const event = { triggeredByAccelerator: false, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false }
 	// As in Electron, a role that Neutron runs here takes the place of click.
@@ -911,10 +965,12 @@ class Menu extends Emitter {
 		return menu
 	}
 	// The menu is sent as it is now: later changes to its items show after
-	// calling this again. null leaves only the app's Quit item on macOS.
+	// calling this again. As in Electron, null (or any falsy value) removes the
+	// menu bar on Windows and Linux and leaves it as it is on macOS.
 	static setApplicationMenu(menu) {
-		if (menu !== null && !(menu instanceof Menu)) throw new TypeError('Menu.setApplicationMenu: menu must be a Menu or null')
-		applicationMenu = menu
+		if (menu && !(menu instanceof Menu)) throw new TypeError('Menu.setApplicationMenu: menu must be a Menu or null')
+		applicationMenu = menu || null
+		applicationMenuSet = true
 		// Electron on macOS leaves the menu bar as it is for null.
 		if (readyInfo && (menu || process.platform !== 'darwin')) sendApplicationMenu()
 	}
@@ -929,25 +985,49 @@ let appMenuClicks = null
 
 // Sends applicationMenu to the core. Called by setApplicationMenu after
 // ready, and at ready for a menu set before it.
+// The application menu is sent once at a time; a checkbox chosen while a
+// menu is on its way changes an item the host has not shown yet, so the menu
+// is sent again after it.
+let appMenuSending = false
+let appMenuStale = false
 function sendApplicationMenu() {
 	if (!readyInfo.capabilities?.includes('app-menu')) {
-		if (applicationMenu) warn(`Menu.setApplicationMenu: the ${readyInfo.engine ?? ''} core has no application menu bar; the menu is not shown`)
+		if (applicationMenu && applicationMenuSet) warn(`Menu.setApplicationMenu: the ${readyInfo.engine ?? ''} core has no application menu bar; the menu is not shown`)
 		return
 	}
-	appMenuClicks ??= api.appMenu.on('click', ({ id, checked, window }) => runItem(appMenuIndex.get(id), checked, window ? (byNativeId.get(window.id) ?? null) : null))
+	appMenuClicks ??= api.appMenu.on('click', ({ id, checked, window }) => {
+		if (checked !== undefined && appMenuSending) appMenuStale = true
+		runItem(appMenuIndex.get(id), checked, window ? (byNativeId.get(window.id) ?? null) : null)
+	})
+	if (appMenuSending) {
+		appMenuStale = true
+		return
+	}
 	const index = new Map()
 	const items = applicationMenu ? wireItems(applicationMenu, index, true) : []
-	// Electron on macOS ignores top-level items that are not submenus.
+	// Electron on macOS ignores top-level items that are not submenus. The
+	// hidden items of a hidden top-level submenu (kept off macOS for their
+	// accelerators) join the first shown submenu.
+	const strays = items.filter((item) => !item.submenu && item.visible === false)
 	const menu = items.filter((item) => {
 		if (item.submenu) return true
+		if (item.visible === false) return false
 		warn('Menu.setApplicationMenu: top-level items that are not submenus are left out by Neutron')
 		return false
 	})
+	if (strays.length && menu.length) menu[0] = { ...menu[0], submenu: [...menu[0].submenu, ...strays] }
 	// Clicks keep reaching the menu on screen until the core takes the new one.
+	appMenuSending = true
 	api.appMenu
 		.set(menu)
 		.then(() => (appMenuIndex = index))
 		.catch(report)
+		.finally(() => {
+			appMenuSending = false
+			if (!appMenuStale) return
+			appMenuStale = false
+			sendApplicationMenu()
+		})
 }
 
 // A tray icon must be a PNG inside the particle directory, given as a path.
