@@ -5,7 +5,10 @@
 //!   neutron cores install <prepared core dir> [--root DIR]
 //!   neutron cores remove <engine>-<version>
 //!   neutron resolve <particle dir>
-//!   neutron build <particle dir> [--out DIR]
+//!   neutron build <particle dir> [--out DIR] [--target linux|macos|windows] [--launcher EXE] [--sign IDENTITY]
+//!
+//! Run with no arguments from an app `neutron build` made, it runs the
+//! particle packaged beside it.
 //!   neutron update [--channel NAME] [--root DIR] [--dry-run]
 
 mod build;
@@ -17,7 +20,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // macOS gives apps opened from Finder on old systems a -psn_ argument.
+    args.retain(|a| !a.starts_with("-psn_"));
+    if args.is_empty() {
+        if let Some(dir) = bundled_particle() {
+            args = vec!["run".into(), dir.to_string_lossy().into_owned()];
+        }
+    }
     match dispatch(&args) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
@@ -25,6 +35,16 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The particle of an app `neutron build` made: beside the executable on
+/// Windows, in Contents/Resources on macOS.
+fn bundled_particle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [dir.join("particle"), dir.parent()?.join("Resources").join("particle")]
+        .into_iter()
+        .find(|p| p.join("particle.json").is_file())
 }
 
 fn dispatch(args: &[String]) -> Result<i32, String> {
@@ -58,12 +78,19 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             run(&particle, &core, runtime.as_ref(), &options)
         }
         ["build", dir, rest @ ..] => {
-            let out = match rest {
-                ["--out", o] => PathBuf::from(o),
-                [] => PathBuf::from("dist"),
-                _ => return Err("usage: neutron build <dir> [--out DIR]".into()),
-            };
-            println!("{}", build::build(&PathBuf::from(dir), &out)?.display());
+            let mut options = build::Options { out: PathBuf::from("dist"), target: build::Target::host(), launcher: None, sign: None };
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                let mut value = || it.next().map(|v| v.to_string()).ok_or(format!("{a} needs a value"));
+                match *a {
+                    "--out" => options.out = PathBuf::from(value()?),
+                    "--target" => options.target = build::Target::parse(&value()?)?,
+                    "--launcher" => options.launcher = Some(PathBuf::from(value()?)),
+                    "--sign" => options.sign = Some(value()?),
+                    _ => return Err("usage: neutron build <dir> [--out DIR] [--target linux|macos|windows] [--launcher EXE] [--sign IDENTITY]".into()),
+                }
+            }
+            println!("{}", build::build(&PathBuf::from(dir), &options)?.display());
             Ok(0)
         }
         ["update", rest @ ..] => {

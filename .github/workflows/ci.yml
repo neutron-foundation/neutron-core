@@ -35,6 +35,46 @@ jobs:
         run: |
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
+      # neutron build on each OS: the package installs the particle where
+      # it should and, on Windows, uninstalls it again.
+      - name: Package a particle
+        run: |
+          set -x
+          cargo build -q --release -p neutron-cli
+          case "$RUNNER_OS" in
+          macOS)
+            target/release/neutron build examples/hello --out dist --sign -
+            codesign --verify --strict --verbose dist/Hello.app
+            plutil -extract CFBundleIdentifier raw dist/Hello.app/Contents/Info.plist | grep -qx dev.neutron.examples.hello
+            hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" dist/Hello-0.1.0.dmg
+            test -x "$RUNNER_TEMP/dmg/Hello.app/Contents/MacOS/Hello"
+            test -f "$RUNNER_TEMP/dmg/Hello.app/Contents/Resources/particle/particle.json"
+            test -L "$RUNNER_TEMP/dmg/Applications"
+            codesign --verify --strict "$RUNNER_TEMP/dmg/Hello.app"
+            hdiutil detach "$RUNNER_TEMP/dmg"
+            ;;
+          Windows)
+            command -v makensis || { choco install nsis -y --no-progress >/dev/null; export PATH="$PATH:/c/Program Files (x86)/NSIS"; }
+            target/release/neutron build examples/hello --out dist
+            ./dist/Hello-0.1.0-setup.exe //S
+            app="$LOCALAPPDATA/Programs/Hello"
+            test -f "$app/Hello.exe"
+            test -f "$app/particle/particle.json"
+            test -f "$APPDATA/Microsoft/Windows/Start Menu/Programs/Hello.lnk"
+            key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.neutron.examples.hello'
+            reg query "$key" //v DisplayVersion | grep -q 0.1.0
+            # The uninstaller copies itself away and returns at once.
+            "$app/Uninstall.exe" //S
+            for i in $(seq 1 30); do [ -e "$app" ] || break; sleep 1; done
+            test ! -e "$app"
+            test ! -e "$APPDATA/Microsoft/Windows/Start Menu/Programs/Hello.lnk"
+            if reg query "$key" 2>/dev/null; then exit 1; fi
+            ;;
+          Linux)
+            target/release/neutron build examples/hello --out dist
+            dpkg-deb -c dist/dev.neutron.examples.hello_0.1.0_amd64.deb | grep -q particles/dev.neutron.examples.hello/particle.json
+            ;;
+          esac
 
   linux-chromium:
     runs-on: ubuntu-24.04

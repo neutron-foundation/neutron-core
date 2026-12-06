@@ -3,8 +3,8 @@
 //! controller. With a backend, relays between backend and host as described
 //! in `docs/backend-api.md`.
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod mac_bundle;
+// Public for `neutron build`, which makes a particle's installable .app.
+pub mod mac_bundle;
 pub mod particle;
 // Public only for tests/tray.rs, which needs the real main thread.
 #[doc(hidden)]
@@ -232,6 +232,14 @@ fn backend_command(particle: &Particle, runtime: &InstalledCore) -> Command {
         .env("NEUTRON_APP_VERSION", &particle.version)
         .env("NEUTRON_APP_DATA_DIR", data_dir_of(particle));
     cmd.arg(&backend.entry).current_dir(&particle.dir);
+    // An installed particle's launcher has no console (neutron build makes
+    // it a GUI program), and a console runtime it starts would open a
+    // console window of its own.
+    #[cfg(windows)]
+    if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     cmd
 }
 
