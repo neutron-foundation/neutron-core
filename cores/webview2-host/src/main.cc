@@ -905,27 +905,19 @@ void ToggleFullscreen(Window* w) {
   FitWebView(w);
 }
 
-// WebView2 has no editing commands, so the edit roles press their usual keys
-// in the page, which must be in the foreground window.
-void PressKeys(Window* w, std::initializer_list<WORD> keys) {
-  if (GetForegroundWindow() != w->hwnd || !w->controller)
+// WebView2 has no editing commands, so the edit roles run Blink's through
+// the DevTools protocol, as Puppeteer does: a key event that carries the
+// command, applied to the page's focused element. It needs neither the
+// foreground nor keyboard focus.
+void RunEditCommand(Window* w, const char* command) {
+  if (!w->webview)
     return;
-  w->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-  std::vector<INPUT> input;
-  for (WORD key : keys) {
-    INPUT down{};
-    down.type = INPUT_KEYBOARD;
-    down.ki.wVk = key;
-    input.push_back(down);
+  for (const char* type : {"rawKeyDown", "keyUp"}) {
+    json params = {{"type", type}};
+    if (std::string(type) == "rawKeyDown")
+      params["commands"] = json::array({command});
+    w->webview->CallDevToolsProtocolMethod(L"Input.dispatchKeyEvent", Wide(Dump(params)).c_str(), nullptr);
   }
-  for (auto it = keys.end(); it != keys.begin();) {
-    INPUT up{};
-    up.type = INPUT_KEYBOARD;
-    up.ki.wVk = *--it;
-    up.ki.dwFlags = KEYEVENTF_KEYUP;
-    input.push_back(up);
-  }
-  SendInput(static_cast<UINT>(input.size()), input.data(), sizeof(INPUT));
 }
 
 void RunRole(int64_t window_id, const std::string& role) {
@@ -948,21 +940,21 @@ void RunRole(int64_t window_id, const std::string& role) {
   else if (role == "togglefullscreen")
     ToggleFullscreen(w);
   else if (role == "undo")
-    PressKeys(w, {VK_CONTROL, 'Z'});
+    RunEditCommand(w, "undo");
   else if (role == "redo")
-    PressKeys(w, {VK_CONTROL, 'Y'});
+    RunEditCommand(w, "redo");
   else if (role == "cut")
-    PressKeys(w, {VK_CONTROL, 'X'});
+    RunEditCommand(w, "cut");
   else if (role == "copy")
-    PressKeys(w, {VK_CONTROL, 'C'});
+    RunEditCommand(w, "copy");
   else if (role == "paste")
-    PressKeys(w, {VK_CONTROL, 'V'});
+    RunEditCommand(w, "paste");
   else if (role == "pasteAndMatchStyle")
-    PressKeys(w, {VK_CONTROL, VK_SHIFT, 'V'});
+    RunEditCommand(w, "pasteAndMatchStyle");
   else if (role == "delete")
-    PressKeys(w, {VK_DELETE});
+    RunEditCommand(w, "delete");
   else if (role == "selectAll")
-    PressKeys(w, {VK_CONTROL, 'A'});
+    RunEditCommand(w, "selectAll");
 }
 
 void RunAppCommand(int64_t window_id, UINT command) {
@@ -1191,8 +1183,12 @@ void SetUpWebView(Window* w, const std::wstring& url, bool show) {
             args->get_PhysicalKeyStatus(&status);
             // A held key chooses the item once and still never reaches the page.
             Window* w = WindowFor(id);
-            if (w && MatchAccelerator(w->hwnd, vk, !status.WasKeyDown))
+            bool matched = w && MatchAccelerator(w->hwnd, vk, !status.WasKeyDown);
+            if (matched)
               args->put_Handled(TRUE);
+            if (g_settings.test_hooks)
+              fprintf(stderr, "neutron keys: page vk=%02x ctrl=%d shift=%d matched=%d\n", vk,
+                      GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0, matched);
             return S_OK;
           })
           .Get(),
@@ -1527,7 +1523,11 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
     if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
       HWND root = msg.hwnd ? GetAncestor(msg.hwnd, GA_ROOT) : nullptr;
       bool repeat = (msg.lParam & (1 << 30)) != 0;
-      if (root && g_window_ids.count(root) && MatchAccelerator(root, static_cast<UINT>(msg.wParam), !repeat))
+      bool matched = root && g_window_ids.count(root) && MatchAccelerator(root, static_cast<UINT>(msg.wParam), !repeat);
+      if (g_settings.test_hooks)
+        fprintf(stderr, "neutron keys: loop vk=%02x ctrl=%d shift=%d matched=%d\n", static_cast<unsigned>(msg.wParam),
+                GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0, matched);
+      if (matched)
         continue;
     }
     TranslateMessage(&msg);
