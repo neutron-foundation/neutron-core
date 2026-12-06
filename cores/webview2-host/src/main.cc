@@ -42,6 +42,7 @@ constexpr char kParticleOrigin[] = "particle://app";
 constexpr uint32_t kMaxFrame = 16u * 1024 * 1024;
 constexpr UINT kChannelMessage = WM_APP + 1;  // lParam: std::string* frame body
 constexpr UINT kChannelClosed = WM_APP + 2;
+constexpr UINT kShowPopup = WM_APP + 3;  // to a particle window: open the pending popup
 
 // ---------------------------------------------------------------------------
 // Strings.
@@ -457,12 +458,16 @@ void Quit() {
   QuitIfDone();
 }
 
+void DismissPopup(int64_t window);
+
 void OnWindowDestroyed(HWND hwnd) {
   auto it = g_window_ids.find(hwnd);
   if (it == g_window_ids.end())
     return;
   int64_t id = it->second;
   g_window_ids.erase(it);
+  // Closing a window dismisses its popup.
+  DismissPopup(id);
   std::unique_ptr<Window> w = std::move(g_windows[id]);
   g_windows.erase(id);
   // A window destroys the menu it shows; a full-screen one shows none.
@@ -1025,6 +1030,167 @@ bool MatchAccelerator(HWND hwnd, UINT vk, bool run) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// menu.popup: a Win32 popup menu on the page, answered when it closes.
+// TrackPopupMenuEx runs its own message loop until the menu closes, so a
+// request only posts kShowPopup to the window; channel messages are still
+// handled while the menu is open. A newer popup closes the open one and
+// opens after it.
+
+struct PopupChoice {
+  std::string id;
+  bool checkbox = false, checked = false, enabled = true;
+};
+
+struct Popup {
+  int64_t request = 0, window = 0;
+  HMENU menu = CreatePopupMenu();
+  int x = 0, y = 0;  // CSS pixels in the page
+  std::vector<PopupChoice> choices;     // command - 1 -> choice
+  std::map<std::string, UINT> paths;    // "i,j,..." in the request's items -> command
+  bool answered = false;
+  int count = 0;
+  ~Popup() { DestroyMenu(menu); }
+};
+std::shared_ptr<Popup> g_popup;  // the newest, open or about to open
+bool g_popup_showing = false;
+
+// Answers the request once: with the choice (command > 0), or {} when dismissed.
+void FinishPopup(Popup* p, UINT command) {
+  if (p->answered)
+    return;
+  p->answered = true;
+  json result = json::object();
+  if (command > 0 && command <= p->choices.size() && p->choices[command - 1].enabled) {
+    const PopupChoice& c = p->choices[command - 1];
+    result["id"] = c.id;
+    if (c.checkbox)
+      result["checked"] = !c.checked;
+  }
+  Respond(p->request, result);
+}
+
+bool BuildPopup(Popup* p, HMENU menu, const json& list, const std::string& path, bool enabled, int depth,
+                std::string& error) {
+  if (depth > 4) {
+    error = "menus nest at most 4 deep";
+    return false;
+  }
+  for (size_t i = 0; i < list.size(); ++i) {
+    const json& d = list[i];
+    if (++p->count > 256) {
+      error = "a menu has at most 256 items";
+      return false;
+    }
+    if (!d.is_object()) {
+      error = "menu items must be objects";
+      return false;
+    }
+    std::string type = StringAt(d, "type");
+    if (type == "separator") {
+      AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      continue;
+    }
+    if (!d.contains("label") || !d["label"].is_string()) {
+      error = "menu item without a label";
+      return false;
+    }
+    std::string label = StringAt(d, "label");
+    bool item_enabled = enabled && BoolAt(d, "enabled", true);
+    UINT grayed = item_enabled ? 0 : MF_GRAYED;
+    std::string item_path = path + (path.empty() ? "" : ",") + std::to_string(i);
+    if (d.contains("submenu")) {
+      if (!d["submenu"].is_array()) {
+        error = "submenu must be an array";
+        return false;
+      }
+      HMENU sub = CreatePopupMenu();
+      AppendMenuW(menu, MF_POPUP | grayed, reinterpret_cast<UINT_PTR>(sub), MenuLabel(label).c_str());
+      if (!BuildPopup(p, sub, d["submenu"], item_path, item_enabled, depth + 1, error))
+        return false;
+      continue;
+    }
+    std::string id = StringAt(d, "id");
+    if (id.empty()) {
+      error = "menu item \"" + label + "\" needs an id";
+      return false;
+    }
+    if (!type.empty() && type != "normal" && type != "checkbox") {
+      error = "unknown menu item type \"" + type + "\"";
+      return false;
+    }
+    PopupChoice c{id, type == "checkbox", BoolAt(d, "checked", false), item_enabled};
+    p->choices.push_back(c);
+    UINT command = static_cast<UINT>(p->choices.size());
+    p->paths[item_path] = command;
+    AppendMenuW(menu, MF_STRING | grayed | (c.checked ? MF_CHECKED : 0), command, MenuLabel(label).c_str());
+  }
+  return true;
+}
+
+void RunPopup() {
+  std::shared_ptr<Popup> p = g_popup;
+  Window* w = p ? WindowFor(p->window) : nullptr;
+  if (!p || p->answered || !w)
+    return;
+  // CSS pixels to screen pixels: the window's DPI and the page's zoom.
+  double zoom = 1;
+  if (w->controller)
+    w->controller->get_ZoomFactor(&zoom);
+  double scale = GetDpiForWindow(w->hwnd) / 96.0 * zoom;
+  POINT at = {static_cast<LONG>(p->x * scale), static_cast<LONG>(p->y * scale)};
+  // The window may be destroyed while the menu is open; only its handle is used after.
+  HWND hwnd = w->hwnd;
+  ClientToScreen(hwnd, &at);
+  g_popup_showing = true;
+  SetForegroundWindow(hwnd);
+  UINT command = static_cast<UINT>(TrackPopupMenuEx(
+      p->menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, at.x, at.y,
+      hwnd, nullptr));
+  PostMessageW(hwnd, WM_NULL, 0, 0);  // as TrackPopupMenu's documentation asks
+  g_popup_showing = false;
+  FinishPopup(p.get(), command);
+  if (g_popup == p)
+    g_popup = nullptr;
+  // A newer popup asked for while this one was open.
+  if (g_popup && !g_popup->answered)
+    if (Window* next = WindowFor(g_popup->window))
+      PostMessageW(next->hwnd, kShowPopup, 0, 0);
+}
+
+// Dismisses the open or pending popup, if any (or only |window|'s).
+void DismissPopup(int64_t window) {
+  if (!g_popup || (window && g_popup->window != window))
+    return;
+  FinishPopup(g_popup.get(), 0);
+  if (g_popup_showing)
+    EndMenu();
+  else
+    g_popup = nullptr;
+}
+
+void ShowPopup(int64_t id, Window* w, const json& params) {
+  auto list = params.find("menu");
+  if (list == params.end() || !list->is_array())
+    return Fail(id, "bad_params", "menu must be an array");
+  auto p = std::make_shared<Popup>();
+  p->request = id;
+  p->window = w->id;
+  std::string error;
+  if (!BuildPopup(p.get(), p->menu, *list, "", true, 1, error))
+    return Fail(id, "bad_params", error);
+  auto int_at = [&](const char* key) {
+    auto it = params.find(key);
+    return it != params.end() && it->is_number_integer() ? it->get<int>() : 0;
+  };
+  p->x = int_at("x");
+  p->y = int_at("y");
+  DismissPopup(0);
+  g_popup = p;
+  if (!g_popup_showing)
+    PostMessageW(w->hwnd, kShowPopup, 0, 0);
+}
+
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto it = g_window_ids.find(hwnd);
   Window* w = it == g_window_ids.end() ? nullptr : WindowFor(it->second);
@@ -1036,6 +1202,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         w->controller->put_Bounds(bounds);
       }
       break;
+    case kShowPopup:
+      RunPopup();
+      return 0;
     case WM_COMMAND:
       // A menu bar choice (0) or an accelerator MatchAccelerator posted (1).
       if (w && lp == 0 && HIWORD(wp) <= 1) {
@@ -1354,6 +1523,18 @@ void HandleRequest(int64_t id, const std::string& method, const json& p) {
   }
   if (method == "test.appMenu" && g_settings.test_hooks)
     return Respond(id, {{"menu", DescribeAppMenu(g_app_menu)}});
+  if (method == "test.choosePopup" && g_settings.test_hooks) {
+    std::string path;
+    auto list = p.find("path");
+    for (size_t i = 0; list != p.end() && list->is_array() && i < list->size(); ++i)
+      path += (i ? "," : "") + std::to_string((*list)[i].is_number_integer() ? (*list)[i].get<int64_t>() : -1);
+    auto found = g_popup && !g_popup->answered ? g_popup->paths.find(path) : std::map<std::string, UINT>::iterator();
+    if (!g_popup || g_popup->answered || found == g_popup->paths.end())
+      return Fail(id, "bad_params", "no open popup item at that path");
+    FinishPopup(g_popup.get(), found->second);
+    DismissPopup(0);
+    return Respond(id);
+  }
   if (method == "test.clickAppMenu" && g_settings.test_hooks) {
     const std::vector<AppItem>* items = &g_app_menu;
     const AppItem* item = nullptr;
@@ -1376,7 +1557,7 @@ void HandleRequest(int64_t id, const std::string& method, const json& p) {
 
   static const char* window_methods[] = {"window.close",   "window.setTitle", "window.focus",
                                          "webview.navigate", "webview.executeScript", "ipc.send",
-                                         "dialog.openFile"};
+                                         "dialog.openFile", "menu.popup"};
   bool known = std::find(std::begin(window_methods), std::end(window_methods), method) !=
                    std::end(window_methods) ||
                (method == "test.evaluate" && g_settings.test_hooks);
@@ -1416,6 +1597,8 @@ void HandleRequest(int64_t id, const std::string& method, const json& p) {
                      {"channel", string_of("channel")},
                      {"payload", ValueAt(p, "payload")}});
     Respond(id);
+  } else if (method == "menu.popup") {
+    ShowPopup(id, w, p);
   } else if (method == "dialog.openFile") {
     Respond(id, {{"paths", OpenFileDialog(w->hwnd, p)}});
   } else if (method == "test.evaluate") {
@@ -1523,7 +1706,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
 
             LPWSTR version = nullptr;
             env->get_BrowserVersionString(&version);
-            json caps = {"window", "webview", "ipc", "dialog", "app-menu"};
+            json caps = {"window", "webview", "ipc", "dialog", "menu", "app-menu"};
             // A real Chrome DevTools Protocol endpoint, from the runtime itself.
             if (!g_settings.debug_port.empty())
               caps.push_back("devtools");
