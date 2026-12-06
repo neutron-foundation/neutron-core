@@ -263,12 +263,14 @@ test('Menu.popup and Tray map onto menu.popup and tray.set', async (t) => {
 })
 
 // The appmenu fixture, standing in for an OS (FIXTURE_PLATFORM).
-function appMenuFixture(platform) {
+function appMenuFixture(platform, { noMenu = false } = {}) {
 	process.env.FIXTURE_PLATFORM = platform
+	if (noMenu) process.env.FIXTURE_NO_MENU = '1'
 	try {
 		return new FakeLauncher(path.join(fixtures, 'appmenu'), 'main.js', { info: { name: 'Chat', capabilities: ['window', 'webview', 'ipc', 'app-menu'] } })
 	} finally {
 		delete process.env.FIXTURE_PLATFORM
+		delete process.env.FIXTURE_NO_MENU
 	}
 }
 
@@ -311,6 +313,11 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 				{ label: 'Zoom In', enabled: true, accelerator: 'CmdOrCtrl+Plus' },
 				{ label: 'Numpad', enabled: true },
 				{ label: 'None', enabled: true },
+				// Only printable ASCII keys go out; & mnemonics are taken out; doubled separators fold.
+				{ label: 'Accent', enabled: true },
+				{ label: 'Ask', enabled: true, accelerator: 'CmdOrCtrl+?' },
+				{ type: 'separator' },
+				{ label: 'Off Now', enabled: true },
 			],
 		},
 		{
@@ -320,7 +327,7 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 		},
 		{ label: 'Help', enabled: true, submenu: [{ label: 'Docs', enabled: true }] },
 	])
-	assert.equal(ids.length, 10)
+	assert.equal(ids.length, 13)
 	assert.match(l.stderr, /MenuItem accelerator 'numadd' on 'Numpad' is not supported by Neutron/)
 	assert.doesNotMatch(l.stderr, /accelerator 'null'/)
 	assert.match(l.stderr, /MenuItem role 'toggleDevTools' is not supported by Neutron yet/)
@@ -350,6 +357,14 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 	l.event('menu.clicked', { id: secret.id })
 	await l.waitForLine('secret')
 
+	// An item disabled after the menu was sent no longer runs.
+	const off = params.menu[1].submenu.at(-1)
+	l.message(100, 'disable')
+	await new Promise((r) => setTimeout(r, 100))
+	l.event('menu.clicked', { id: off.id })
+	await new Promise((r) => setTimeout(r, 100))
+	assert.ok(!l.lines().includes('off ran'))
+
 	// On macOS, null leaves the menu bar as it is.
 	const sets = () => l.received.filter((m) => m.method === 'menu.setApplicationMenu').length
 	const before = sets()
@@ -368,12 +383,38 @@ test('Menu.setApplicationMenu on Windows: Exit has no key, and null removes the 
 	t.after(() => l.kill())
 	l.ready()
 	const { params } = await l.waitForRequest('menu.setApplicationMenu')
-	const quit = params.menu[0].submenu.at(-1)
-	assert.deepEqual([quit.label, quit.accelerator], ['Exit', undefined])
+	const quit = params.menu[0].submenu.find((i) => i.label === 'Exit')
+	assert.deepEqual([quit?.label, quit?.accelerator], ['Exit', undefined])
+	// Off macOS a hidden submenu's items keep their accelerators, hidden in the first submenu.
+	const reload = params.menu[0].submenu.find((i) => i.label === 'Reload')
+	assert.deepEqual([reload?.visible, reload?.accelerator], [false, 'F5'])
+	assert.ok(!params.menu.some((m) => m.label === 'Dev'))
+	// Electron's Edit menu off macOS.
+	assert.deepEqual(
+		params.menu.find((m) => m.label === 'Edit').submenu.map((i) => i.role ?? i.type),
+		['undo', 'redo', 'separator', 'cut', 'copy', 'paste', 'delete', 'separator', 'selectAll'],
+	)
+	l.event('menu.clicked', { id: reload.id })
+	await l.waitForLine('reload')
 	await l.waitForRequest('window.create')
 	l.message(100, 'clear')
 	const cleared = await l.waitFor((m) => m.method === 'menu.setApplicationMenu' && m.params.menu.length === 0)
 	assert.deepEqual(cleared.params.menu, [])
+})
+
+test("Without Menu.setApplicationMenu, Electron's default menu shows; its quit and close run through the shim", async (t) => {
+	const l = appMenuFixture('darwin', { noMenu: true })
+	t.after(() => l.kill())
+	l.ready()
+	const { params } = await l.waitForRequest('menu.setApplicationMenu')
+	assert.deepEqual(params.menu.map((m) => m.label), ['Chat', 'File', 'Edit', 'View', 'Window'])
+	const close = params.menu[1].submenu[0]
+	assert.deepEqual([close.label, close.accelerator, close.role], ['Close Window', 'CmdOrCtrl+W', undefined])
+	await l.waitForRequest('window.create')
+	l.event('webview.loaded', { windowId: 100, url: 'particle://app/index.html' })
+	await l.waitForLine('loaded')
+	l.event('menu.clicked', { id: close.id, windowId: 100 })
+	await l.waitForRequest('window.close')
 })
 
 test('Menu.setApplicationMenu on a core without app-menu warns and sends nothing', async (t) => {

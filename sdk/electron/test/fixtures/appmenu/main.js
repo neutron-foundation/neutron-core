@@ -7,8 +7,8 @@ const { app, BrowserWindow, Menu, ipcMain } = require('electron')
 const report = (line) => process.stderr.write(`fixture: ${line}\n`)
 let win = null
 
-Menu.setApplicationMenu(
-	Menu.buildFromTemplate([
+// FIXTURE_NO_MENU: the app sets no menu, so Electron's default one shows.
+const menu = Menu.buildFromTemplate([
 		{ role: 'appMenu' },
 		{
 			label: 'File',
@@ -25,15 +25,22 @@ Menu.setApplicationMenu(
 				{ label: 'Zoom In', accelerator: 'CmdOrCtrl++' },
 				{ label: 'Numpad', accelerator: 'numadd' },
 				{ label: 'None', accelerator: null },
+				{ label: 'Accent', accelerator: 'CmdOrCtrl+é' },
+				{ label: 'Ask', accelerator: 'CmdOrCtrl+?' },
+				{ type: 'separator' },
+				{ type: 'separator' },
+				{ id: 'off', label: 'Off &Now', click: () => report('off ran') },
 			],
 		},
+		{ label: 'Dev', visible: false, submenu: [{ label: 'Reload', accelerator: 'F5', click: () => report('reload') }] },
 		{ role: 'editMenu' },
 		{ role: 'help', submenu: [{ label: 'Docs' }] },
 		{ label: 'Loose', click: () => {} },
-	]),
-)
+])
+if (!process.env.FIXTURE_NO_MENU) Menu.setApplicationMenu(menu)
 
 // Replaces the menu with one the fake launcher may refuse.
+ipcMain.on('disable', () => (menu.getMenuItemById('off').enabled = false))
 ipcMain.on('clear', () => Menu.setApplicationMenu(null))
 app.on('before-quit', () => report('before-quit'))
 app.on('will-quit', () => report('will-quit'))
