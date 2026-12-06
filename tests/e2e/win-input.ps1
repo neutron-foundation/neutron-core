@@ -2,6 +2,7 @@
 #   win-input.ps1 focus <window title>        brings the window to the front
 #   win-input.ps1 keys <vk,vk,...>            presses the keys in order, releases them in reverse
 #   win-input.ps1 clickmenu <title> <index>   clicks a top-level item of the window's menu bar
+#   win-input.ps1 clickclient <title> <x> <y> clicks at a point of the window's client area, in pixels
 #   win-input.ps1 shot <png path>             screenshots the primary screen
 param([string]$Command, [string]$Arg1, [string]$Arg2)
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,8 @@ public static class NeutronInput {
   [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
   [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr menu, uint item, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
 }
 '@
@@ -66,6 +69,18 @@ switch ($Command) {
     [NeutronInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
     [NeutronInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     "clicked $($r.Left),$($r.Top)"
+  }
+  'clickclient' {
+    $h = Find-Particle $Arg1
+    $p = New-Object NeutronInput+POINT
+    $xy = $Arg2.Split(',')
+    $p.X = [int]$xy[0]; $p.Y = [int]$xy[1]
+    [NeutronInput]::ClientToScreen($h, [ref]$p) | Out-Null
+    [NeutronInput]::SetCursorPos($p.X, $p.Y) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [NeutronInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [NeutronInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    "clicked $($p.X),$($p.Y)"
   }
   'shot' {
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds

@@ -67,7 +67,12 @@ try {
 
 	report(input('focus', title) === 'focused', 'the window comes to the front')
 	await sleep(500)
-	await evaluate(`document.getElementById('field').focus(); keys.length = 0; 1`)
+	// A real click in the text field gives the page keyboard focus, as a user's would.
+	const at = await evaluate(`const r = document.getElementById('field').getBoundingClientRect(); [Math.round((r.left + r.width / 2) * devicePixelRatio), Math.round((r.top + r.height / 2) * devicePixelRatio)].join(',')`)
+	console.log(`  ${input('clickclient', title, at)}`)
+	await sleep(300)
+	await evaluate(`keys.length = 0; 1`)
+	report((await evaluate(`document.activeElement.id`)) === 'field', 'a mouse click puts the focus in the page')
 
 	// Keys while the page has focus reach the host through AcceleratorKeyPressed.
 	const pressed = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.N))
