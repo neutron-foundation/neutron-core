@@ -121,7 +121,7 @@ switch ($Command) {
   'childtext' {
     $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)
     if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
-    $c = [NeutronInput]::FindWindowExW($h, [IntPtr]::Zero, $Arg3, $null)
+    $c = [NeutronInput]::FindWindowExW($h, [IntPtr]::Zero, $Arg3, [NullString]::Value)
     if ($c -eq [IntPtr]::Zero) { throw "no $Arg3 child" }
     $sb = New-Object System.Text.StringBuilder 512
     [NeutronInput]::GetWindowTextW($c, $sb, 512) | Out-Null
