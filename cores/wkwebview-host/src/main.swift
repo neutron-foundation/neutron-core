@@ -337,10 +337,20 @@ final class Host {
     // The controller sends no events in protocol version 1.
   }
 
+  // WebKit saves storage (localStorage, IndexedDB, cookies) in its own
+  // processes, after the page has written it, and they end with this one, so
+  // exiting at once can lose the last writes. WebKit has no call to wait for
+  // them: closing the pages sends their pending writes, a round trip to the
+  // data store lets those land, and a short wait lets the store commit them.
+  // The deadline caps the whole wait.
   func quit() {
+    if quitting { return }
     quitting = true
     for entry in Array(windows.values) { entry.window.close() }
-    exit(0)
+    dataStore.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { _ in
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { exit(0) }
   }
 
   func windowClosed(_ id: Int) {
@@ -844,9 +854,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   let host: Host
   init(host: Host) { self.host = host }
   // Quitting from the menu closes every window first, as app.quit does.
+  // quit() exits once WebKit has saved storage.
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     host.quit()
-    return .terminateNow
+    return .terminateCancel
   }
 }
 
