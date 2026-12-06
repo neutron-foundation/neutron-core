@@ -89,7 +89,7 @@ pub fn install_missing(particle: &Particle, store: &Store) -> Result<(), String>
         let size = release.archives[platform].size;
         let what = format!("{} {} ({} MB)", release.engine, release.version, size.div_ceil(1_000_000));
         eprintln!("neutron: {} needs {what}; downloading it", particle.name);
-        notify_user(&particle.name, &format!("Setting up {}", particle.name), &format!("Downloading {what}. {} starts when it is done.", particle.name));
+        notify_user(particle, &format!("Setting up {}", particle.name), &format!("Downloading {what}. {} starts when it is done.", particle.name));
         install_core(store, root, release, &channel, platform, &state.join("work"))
             .map_err(|e| format!("installing {}-{}: {e}", release.engine, release.version))?;
     }
