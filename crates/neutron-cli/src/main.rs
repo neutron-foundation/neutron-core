@@ -5,12 +5,18 @@
 //!   neutron cores install <prepared core dir> [--root DIR]
 //!   neutron cores remove <engine>-<version>
 //!   neutron resolve <particle dir>
-//!   neutron build <particle dir> [--out DIR] [--target linux|macos|windows] [--launcher EXE] [--sign IDENTITY]
+//!   neutron build <particle dir> [--out DIR] [--target linux|macos|windows] [--format FORMAT]
+//!                 [--launcher EXE] [--sign IDENTITY] [--update-url URL --update-key HEX...]
 //!
 //! Run with no arguments from an app `neutron build` made, it runs the
-//! particle packaged beside it.
+//! particle packaged beside it, and shows errors as notifications, as such
+//! an app has no terminal.
+//!
+//! `neutron run` first installs missing cores from the particle's release
+//! channel (see bootstrap.rs).
 //!   neutron update [--channel NAME] [--root DIR] [--dry-run]
 
+mod bootstrap;
 mod build;
 mod update;
 
@@ -23,15 +29,20 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // macOS gives apps opened from Finder on old systems a -psn_ argument.
     args.retain(|a| !a.starts_with("-psn_"));
+    let mut bundled = None;
     if args.is_empty() {
         if let Some(dir) = bundled_particle() {
             args = vec!["run".into(), dir.to_string_lossy().into_owned()];
+            bundled = Particle::load(&dir).ok();
         }
     }
     match dispatch(&args) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("neutron: {e}");
+            if let Some(p) = bundled {
+                neutron_launcher::notify_user(&p.name, &format!("{} could not start", p.name), &e);
+            }
             ExitCode::from(1)
         }
     }
@@ -53,6 +64,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match words.as_slice() {
         ["run", dir, rest @ ..] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
+            bootstrap::install_missing(&particle, &store)?;
             let core = resolve_core(&particle, &store)?;
             let runtime = resolve_runtime(&particle, &store)?;
             let mut options = Options::default();
@@ -78,17 +90,32 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             run(&particle, &core, runtime.as_ref(), &options)
         }
         ["build", dir, rest @ ..] => {
-            let mut options = build::Options { out: PathBuf::from("dist"), target: build::Target::host(), launcher: None, sign: None };
+            let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+            let mut options = build::Options {
+                out: PathBuf::from("dist"),
+                format: build::Format::of(build::Target::host()),
+                launcher: None,
+                sign: None,
+                update_url: env("NEUTRON_UPDATE_URL"),
+                update_keys: env("NEUTRON_UPDATE_KEYS").map(|k| k.split(',').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect()).unwrap_or_default(),
+            };
+            let mut keys = Vec::new();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 let mut value = || it.next().map(|v| v.to_string()).ok_or(format!("{a} needs a value"));
                 match *a {
                     "--out" => options.out = PathBuf::from(value()?),
-                    "--target" => options.target = build::Target::parse(&value()?)?,
+                    "--target" => options.format = build::Format::of(build::Target::parse(&value()?)?),
+                    "--format" => options.format = build::Format::parse(&value()?)?,
                     "--launcher" => options.launcher = Some(PathBuf::from(value()?)),
                     "--sign" => options.sign = Some(value()?),
-                    _ => return Err("usage: neutron build <dir> [--out DIR] [--target linux|macos|windows] [--launcher EXE] [--sign IDENTITY]".into()),
+                    "--update-url" => options.update_url = Some(value()?),
+                    "--update-key" => keys.push(value()?),
+                    _ => return Err("usage: neutron build <dir> [--out DIR] [--target linux|macos|windows] [--format deb|appimage|dmg|nsis|msix] [--launcher EXE] [--sign IDENTITY] [--update-url URL --update-key HEX...]".into()),
                 }
+            }
+            if !keys.is_empty() {
+                options.update_keys = keys;
             }
             println!("{}", build::build(&PathBuf::from(dir), &options)?.display());
             Ok(0)
@@ -141,6 +168,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             store.remove(&core).map_err(|e| e.to_string())?;
             Ok(0)
         }
-        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run]".into()),
+        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run]".into()),
     }
 }

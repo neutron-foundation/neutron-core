@@ -86,7 +86,7 @@ impl EngineVersion {
         parts.filter(|p| !p.is_empty()).map(EngineVersion)
     }
     /// The first three parts as semver, for matching ranges such as `^156`.
-    fn semver(&self) -> semver::Version {
+    pub fn semver(&self) -> semver::Version {
         let p = |i: usize| self.0.get(i).copied().unwrap_or(0);
         semver::Version::new(p(0), p(1), p(2))
     }

@@ -163,3 +163,49 @@ fn needs_a_server_and_keys() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).contains("NEUTRON_UPDATE_URL is not set"), "{}", text(&out));
 }
+
+/// `neutron run` on a machine without the particle's core: the core comes
+/// from the channel in the particle's `.neutron-channel.json`, as in a
+/// package `neutron build` made.
+#[test]
+fn run_installs_a_missing_core_from_the_particle_channel() {
+    let env = Env::new();
+    let particle = env.dir.join("particle");
+    fs::create_dir_all(particle.join("app")).unwrap();
+    fs::write(
+        particle.join("particle.json"),
+        json!({ "id": "dev.neutron.test.first-run", "name": "First Run", "version": "1.0.0", "engine": { "chromium": "^156" } }).to_string(),
+    )
+    .unwrap();
+    // The newest release in range is installed: not the newer major, and not
+    // the insecure one.
+    env.publish(1, vec![env.core_release("156.0.1.1", false), env.core_release("156.0.9.1", true), env.core_release("157.0.0.1", false)]);
+    let run = |key: &str| {
+        let channel = json!({ "url": file_url(&env.dir.join("server")), "keys": [key], "channel": "stable" });
+        fs::write(particle.join(".neutron-channel.json"), channel.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_neutron"))
+            .args(["run", particle.to_str().unwrap()])
+            .env("NEUTRON_CORES", env.dir.join("cores"))
+            .env("NEUTRON_DATA", env.dir.join("data"))
+            .env_remove("NEUTRON_UPDATE_URL")
+            .env("NEUTRON_UPDATE_ALLOW_FILE", "1")
+            .output()
+            .unwrap()
+    };
+
+    // A channel signed by another key installs nothing.
+    let out = run(&SecretKey::generate().public().to_hex());
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("not signed by a trusted key"), "{}", text(&out));
+    assert!(env.installed().is_empty());
+
+    let out = run(&env.key.public().to_hex());
+    assert!(text(&out).contains("needs chromium 156.0.1.1"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+
+    // Once installed, the channel is not needed.
+    fs::remove_file(env.dir.join("server/stable.json")).unwrap();
+    let out = run(&env.key.public().to_hex());
+    assert!(!text(&out).contains("release channel"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+}

@@ -3,7 +3,7 @@
 
 use crate::manifest::{CoreRelease, Manifest};
 use crate::{install_core, write_atomic, Error, Result};
-use neutron_manager::{EngineVersion, InstalledCore, Store};
+use neutron_manager::{EngineRequirement, EngineVersion, InstalledCore, Store};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -95,6 +95,19 @@ fn select<'a>(manifest: &'a Manifest, engine: &str, major_version: u64, platform
         .iter()
         .filter(|r| r.engine == engine && major(&r.version) == Some(major_version))
         .filter(|r| !r.insecure && r.archives.contains_key(platform) && machine.is_none_or(|m| in_rollout(m, r)))
+        .max_by_key(|r| r.engine_version())
+}
+
+/// The release to install when no installed core satisfies `requirement`,
+/// as when a particle first starts on a machine: the newest release in the
+/// requirement's range that is not insecure, has an archive for `platform`,
+/// and whose rollout includes this machine.
+pub fn select_for_requirement<'a>(manifest: &'a Manifest, requirement: &EngineRequirement, platform: &str, machine: &MachineId) -> Option<&'a CoreRelease> {
+    manifest
+        .cores
+        .iter()
+        .filter(|r| r.engine == requirement.engine && requirement.range.matches(&r.engine_version().semver()))
+        .filter(|r| !r.insecure && r.archives.contains_key(platform) && in_rollout(machine, r))
         .max_by_key(|r| r.engine_version())
 }
 

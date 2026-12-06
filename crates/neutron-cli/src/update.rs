@@ -26,21 +26,46 @@ pub struct Options {
     pub dry_run: bool,
 }
 
+/// Where releases come from: the server's base URL and the keys trusted to
+/// sign its manifests.
+pub struct Source {
+    pub url: String,
+    pub keys: Vec<PublicKey>,
+}
+
+impl Source {
+    /// From `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS`; also applies
+    /// `NEUTRON_UPDATE_ALLOW_FILE`.
+    pub fn from_env() -> Result<Source, String> {
+        let url = std::env::var("NEUTRON_UPDATE_URL").map_err(|_| "NEUTRON_UPDATE_URL is not set; it names the release server")?;
+        let keys = std::env::var("NEUTRON_UPDATE_KEYS").map_err(|_| "NEUTRON_UPDATE_KEYS is not set; it lists the trusted public keys")?;
+        allow_file_urls(std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1"));
+        Source::new(url, keys.split(','), "NEUTRON_UPDATE_KEYS")
+    }
+
+    /// Parses hex keys; `what` names their origin in errors.
+    pub fn new<'a>(url: String, keys: impl IntoIterator<Item = &'a str>, what: &str) -> Result<Source, String> {
+        let keys = keys
+            .into_iter()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| PublicKey::from_hex(k).map_err(|e| format!("{what}: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        if keys.is_empty() {
+            return Err(format!("{what} has no keys"));
+        }
+        Ok(Source { url, keys })
+    }
+
+    pub fn manifest_url(&self, channel: &str) -> String {
+        format!("{}/{channel}.json", self.url.trim_end_matches('/'))
+    }
+}
+
 /// Runs one update pass. Returns 0 when everything succeeded and 1 when any
 /// step failed; every failure is printed and later steps still run.
 pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
-    let base = std::env::var("NEUTRON_UPDATE_URL").map_err(|_| "NEUTRON_UPDATE_URL is not set; it names the release server")?;
-    let keys = std::env::var("NEUTRON_UPDATE_KEYS").map_err(|_| "NEUTRON_UPDATE_KEYS is not set; it lists the trusted public keys")?;
-    let trusted = keys
-        .split(',')
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(|k| PublicKey::from_hex(k).map_err(|e| format!("NEUTRON_UPDATE_KEYS: {e}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    if trusted.is_empty() {
-        return Err("NEUTRON_UPDATE_KEYS has no keys".into());
-    }
-    allow_file_urls(std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1"));
+    let source = Source::from_env()?;
     if !neutron_manager::valid_engine(&options.channel) {
         return Err(format!("bad channel name {:?}", options.channel));
     }
@@ -71,8 +96,7 @@ pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, 
             failed = true;
             continue;
         }
-        let url = format!("{}/{channel}.json", base.trim_end_matches('/'));
-        let manifest = match fetch_manifest(&url, &trusted, channel, now, &state.join(format!("{channel}.state.json"))) {
+        let manifest = match fetch_manifest(&source.manifest_url(channel), &source.keys, channel, now, &state.join(format!("{channel}.state.json"))) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("neutron: channel {channel}: {e}");

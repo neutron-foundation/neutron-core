@@ -165,10 +165,18 @@ pub fn resolve_core(particle: &Particle, store: &Store) -> Result<InstalledCore,
 
 /// Resolves the backend runtime core, such as `node@^24`.
 pub fn resolve_runtime(particle: &Particle, store: &Store) -> Result<Option<InstalledCore>, String> {
+    match runtime_requirement(particle)? {
+        Some(req) => resolve_any(&[req], store).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The backend runtime core the particle needs, if it has a backend.
+pub fn runtime_requirement(particle: &Particle) -> Result<Option<EngineRequirement>, String> {
     let Some(backend) = &particle.backend else { return Ok(None) };
     let (engine, range) = backend.runtime.split_once('@').unwrap_or((&backend.runtime, "*"));
     let range = semver::VersionReq::parse(range).map_err(|e| format!("backend.runtime {:?}: {e}", backend.runtime))?;
-    resolve_any(&[EngineRequirement { engine: engine.to_owned(), range }], store).map(Some)
+    Ok(Some(EngineRequirement { engine: engine.to_owned(), range }))
 }
 
 fn resolve_any(reqs: &[EngineRequirement], store: &Store) -> Result<InstalledCore, String> {
@@ -634,6 +642,12 @@ fn open_external(url: &str) -> Result<Value, Value> {
         }
         Err(e) => Err(protocol::error("internal", e.to_string())),
     }
+}
+
+/// Shows a desktop notification outside the core protocol, such as the
+/// launcher's own progress and errors; failures are ignored.
+pub fn notify_user(app_name: &str, title: &str, body: &str) {
+    let _ = notify(app_name, &json!({ "title": title, "body": body }));
 }
 
 fn notify(app_name: &str, params: &Value) -> Result<Value, Value> {
