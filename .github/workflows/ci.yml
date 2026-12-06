@@ -139,8 +139,38 @@ jobs:
           if (Test-Path $private) { throw "the packaged app wrote to its private copy $private" }
           $app = Get-Process Hello -ErrorAction SilentlyContinue
           if ($app) { $app | Stop-Process -Force; $app | Wait-Process -Timeout 30 }
+          # The update schedule runs the app's execution alias, which app
+          # updates keep, not its install directory, which is named after
+          # the version (schedule.rs, msix_alias).
+          $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\dev.neutron.examples.hello.exe"
+          if (-not (Test-Path $alias)) { throw "no execution alias $alias" }
+          Start-Process $alias -ArgumentList 'schedule', 'install' -Wait
+          $task = "Neutron Update ($env:USERDOMAIN-$env:USERNAME)"
+          $run = (schtasks /Query /TN $task /V /FO LIST | Select-String 'Task To Run').ToString()
+          $run
+          if (-not $run.Contains($alias)) { throw 'the schedule does not run the alias' }
+          $state = "$env:LOCALAPPDATA\Neutron\cores\.neutron-update"
+          if ((Get-Content "$state\schedule.json" | ConvertFrom-Json).exe -ne $alias) { throw 'schedule.json does not name the alias' }
+          # Update the app to 0.2.0; the scheduled run still starts it.
+          $v2 = "$env:RUNNER_TEMP\hello2"
+          Copy-Item -Recurse examples\hello $v2
+          (Get-Content "$v2\particle.json" -Raw) -replace '"version": "0.1.0"', '"version": "0.2.0"' | Set-Content "$v2\particle.json"
+          target\release\neutron.exe build $v2 --format msix --out dist --sign 'CN=Neutron CI' --update-url https://releases.invalid/neutron --update-key fd14655fe31e400e470898afb720538e72c404bd460136767fa7e2c2e12d4c52
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Add-AppxPackage dist\Hello-0.2.0.msix
+          $new = Get-AppxPackage dev.neutron.examples.hello
+          $new | Format-List Version, InstallLocation
+          if ($new.Version -ne '0.2.0.0' -or $new.InstallLocation -eq $pkg.InstallLocation) { throw 'not updated' }
+          Remove-Item "$state\last-run.json" -ErrorAction SilentlyContinue
+          schtasks /Run /TN $task
+          for ($i = 0; $i -lt 60 -and -not (Test-Path "$state\last-run.json"); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path "$state\last-run.json")) { throw 'the scheduled run did not start the updated app' }
+          Get-Content "$state\last-run.json"
+          if ((Get-Content "$state\last-run.json" | ConvertFrom-Json).code -ne 0) { throw 'the scheduled run failed' }
+          target\release\neutron.exe schedule remove
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Neutron"
-          Remove-AppxPackage $pkg.PackageFullName
+          Remove-AppxPackage $new.PackageFullName
           if (Get-AppxPackage dev.neutron.examples.hello) { throw 'not removed' }
       - name: Schedule updates
         run: |

@@ -460,8 +460,10 @@ fn appx_manifest(particle: &Particle, name: &str, publisher: &str, arch: &str) -
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
-  IgnorableNamespaces="uap rescap desktop6">
+  IgnorableNamespaces="uap rescap uap3 desktop desktop6">
   <Identity Name="{identity}" Publisher="{publisher}" Version="{version}" ProcessorArchitecture="{arch}" />
   <Properties>
     <DisplayName>{display}</DisplayName>
@@ -480,6 +482,15 @@ fn appx_manifest(particle: &Particle, name: &str, publisher: &str, arch: &str) -
     <Application Id="App" Executable="{exe}" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="{display}" Description="{display}" BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- A path that survives app updates, unlike the install directory,
+             which is named after the version: the update schedule runs it. -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="{exe}" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="{identity}.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities>

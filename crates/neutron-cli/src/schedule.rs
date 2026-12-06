@@ -29,12 +29,39 @@ pub const INTERVAL_HOURS: u32 = 6;
 /// `APPIMAGE` on.
 pub fn this_exe() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // An MSIX app runs its stable alias; a package built before aliases has
+    // none, and runs its versioned path.
+    #[cfg(windows)]
+    if let Some(alias) = std::env::var_os("LOCALAPPDATA").and_then(|l| msix_alias(&exe, Path::new(&l))).filter(|a| present(a)) {
+        return Ok(alias);
+    }
     if let (Some(image), Some(dir)) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) {
         if !dir.is_empty() && exe.starts_with(&dir) {
             return Ok(PathBuf::from(image));
         }
     }
     Ok(exe)
+}
+
+/// The app execution alias of an MSIX app's executable, which `neutron
+/// build` names after the package identity. The executable itself lives in
+/// `...\WindowsApps\<identity>_<version>_<arch>__<publisher id>`, which
+/// each app update replaces, while the alias in
+/// `%LOCALAPPDATA%\Microsoft\WindowsApps` stays. None outside a package.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn msix_alias(exe: &Path, local_app_data: &Path) -> Option<PathBuf> {
+    let package_dir = exe.parent()?;
+    if !package_dir.parent()?.file_name()?.to_str()?.eq_ignore_ascii_case("WindowsApps") {
+        return None;
+    }
+    let identity = package_dir.file_name()?.to_str()?.split_once('_')?.0;
+    Some(local_app_data.join("Microsoft").join("WindowsApps").join(format!("{identity}.exe")))
+}
+
+/// Whether a file is there. An app execution alias is a reparse point that
+/// only process creation follows, so it is not followed here.
+fn present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir())
 }
 
 /// Refuses to work on a store set by `NEUTRON_CORES`, which the scheduled
@@ -158,7 +185,7 @@ pub fn install(exe: &Path, channel: Option<&UserChannel>) -> Result<(), String> 
 }
 
 fn install_locked(exe: &Path, channel: Option<&UserChannel>) -> Result<(), String> {
-    if !exe.is_absolute() || !exe.is_file() || exe.to_str().is_none_or(|s| s.contains(['\n', '\r'])) {
+    if !exe.is_absolute() || !present(exe) || exe.to_str().is_none_or(|s| s.contains(['\n', '\r'])) {
         return Err(format!("{}: cannot schedule this path; it must be an absolute path to an executable", exe.display()));
     }
     let channel = match channel {
@@ -234,7 +261,7 @@ pub fn ensure(store: &Store) {
     }
     let scheduled = locked(|| {
         let recorded = read_marker()?;
-        if recorded["disabled"] == true || recorded["exe"].as_str().is_some_and(|e| Path::new(e).is_file()) {
+        if recorded["disabled"] == true || recorded["exe"].as_str().is_some_and(|e| present(Path::new(e))) {
             return Ok(false);
         }
         install_locked(&this_exe()?, None).map(|()| true)
@@ -418,8 +445,10 @@ mod imp {
     /// app's launcher, runs as it is.
     pub(super) fn action(exe: &Path) -> Result<(String, String), String> {
         let args = "update --scheduled";
-        let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        if !crate::build::is_console_program(&bytes) {
+        // An app execution alias cannot be read; it starts a packaged app's
+        // GUI launcher.
+        let console = std::fs::read(exe).is_ok_and(|bytes| crate::build::is_console_program(&bytes));
+        if !console {
             return Ok((exe.to_string_lossy().into_owned(), args.into()));
         }
         let windows = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
@@ -509,6 +538,14 @@ mod imp {
 mod tests {
     use super::imp::{exec_word, units};
     use std::path::Path;
+
+    #[test]
+    fn msix_apps_schedule_their_alias() {
+        let local = Path::new("/u/AppData/Local");
+        let exe = Path::new("/p/WindowsApps/dev.neutron.examples.hello_0.1.0.0_x64__8wekyb3d8bbwe/Hello.exe");
+        assert_eq!(super::msix_alias(exe, local).unwrap(), local.join("Microsoft/WindowsApps/dev.neutron.examples.hello.exe"));
+        assert_eq!(super::msix_alias(Path::new("/u/AppData/Local/Programs/Hello/Hello.exe"), local), None);
+    }
 
     #[test]
     fn systemd_units_quote_the_executable() {
