@@ -137,22 +137,48 @@ jobs:
           Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Neutron" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
           if (-not (Test-Path $shared)) { throw "the packaged app did not write $shared" }
           if (Test-Path $private) { throw "the packaged app wrote to its private copy $private" }
-          Get-Process Hello -ErrorAction SilentlyContinue | Stop-Process -Force
+          $app = Get-Process Hello -ErrorAction SilentlyContinue
+          if ($app) { $app | Stop-Process -Force; $app | Wait-Process -Timeout 30 }
           Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Neutron"
           Remove-AppxPackage $pkg.PackageFullName
           if (Get-AppxPackage dev.neutron.examples.hello) { throw 'not removed' }
       - name: Progress window
-        if: runner.os != 'Linux'
         run: |
           set -x
           cargo build -q --release -p neutron-launcher --example progress
           mkdir -p shots
           out="$RUNNER_TEMP/progress.out"
           case "$RUNNER_OS" in
+          Linux)
+            sudo apt-get install -y -qq zenity xvfb xdotool >/dev/null
+            # A DISPLAY nothing serves: no window, and the work goes on.
+            DISPLAY=:77 target/release/examples/progress 2 | grep -qx done
+            # zenity on a real display; closing the window cancels.
+            xvfb-run -a sh -c '
+              target/release/examples/progress 30 > "$0" & pid=$!
+              for i in $(seq 1 50); do w=$(xdotool search --name "Setting up Hello" | head -1); [ -n "$w" ] && break; sleep 0.2; done
+              [ -n "$w" ] || exit 1
+              sleep 2
+              xdotool windowkill "$w"
+              if wait $pid; then exit 1; fi
+            ' "$out"
+            grep -qx cancelled "$out"
+            ;;
           macOS)
-            target/release/examples/progress 8 > "$out" & pid=$!
+            target/release/examples/progress 40 > "$out" & pid=$!
             sleep 4
             screencapture -x shots/macos-progress.png
+            # The example prints "done" with or without a window; check
+            # that it has one on screen.
+            cat > "$RUNNER_TEMP/windows.swift" <<'SWIFT'
+          import CoreGraphics
+          let pid = Int32(CommandLine.arguments[1])!
+          let all = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+          let mine = all.filter { ($0[kCGWindowOwnerPID as String] as? Int32) == pid }
+          print("windows of \(pid): \(mine.count)")
+          exit(mine.isEmpty ? 1 : 0)
+          SWIFT
+            swift "$RUNNER_TEMP/windows.swift" $pid
             wait $pid
             grep -qx done "$out"
             ;;

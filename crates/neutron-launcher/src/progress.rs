@@ -6,11 +6,17 @@
 //!   thread.
 //! - Linux: `zenity --progress`, when a display and zenity are present.
 //!
-//! Closing the window asks the work to stop ([`Progress::cancelled`]).
-//! Where no window can be shown, [`run`] just runs the work.
+//! Closing the window asks the work to stop ([`Progress::cancelled`]); if
+//! it has not stopped a few seconds later, as when a download stalls, the
+//! process exits. Where no window can be shown, [`run`] just runs the work.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long work may run on after a cancel before the process exits.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// What the window shows, set by the work and read by the window.
 #[derive(Default)]
@@ -27,9 +33,11 @@ impl Progress {
         self.total.store(total, Ordering::Relaxed);
         self.done.store(done.min(total), Ordering::Relaxed);
     }
-    /// The line of text above the bar.
+    /// The line of text above the bar. Once cancelled, it says so instead.
     pub fn set_text(&self, text: &str) {
-        *self.text.lock().unwrap() = text.to_owned();
+        if !self.cancelled() {
+            *self.text.lock().unwrap() = text.to_owned();
+        }
     }
     /// Whether the user closed the window.
     pub fn cancelled(&self) -> bool {
@@ -37,7 +45,9 @@ impl Progress {
     }
     #[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        if !self.cancelled.swap(true, Ordering::Relaxed) {
+            *self.text.lock().unwrap() = "Cancelling…".into();
+        }
     }
     /// 0 to 1.
     #[cfg_attr(not(any(target_os = "macos", windows, target_os = "linux")), allow(dead_code))]
@@ -58,6 +68,8 @@ pub fn available() -> bool {
 
 /// Runs `f` on another thread while a window titled `title` shows its
 /// [`Progress`], and returns what `f` returns. Without a window, runs `f`.
+/// When the window is closed and `f` has not returned [`CANCEL_GRACE`]
+/// later, exits the process with status 1.
 pub fn run<R: Send>(title: &str, f: impl FnOnce(&Progress) -> R + Send) -> R {
     let progress = Progress::default();
     if !imp::available() {
@@ -65,7 +77,21 @@ pub fn run<R: Send>(title: &str, f: impl FnOnce(&Progress) -> R + Send) -> R {
     }
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| f(&progress));
-        imp::show(title, &progress, || worker.is_finished());
+        let cancelled_at = Cell::new(None::<Instant>);
+        imp::show(title, &progress, || {
+            if worker.is_finished() {
+                return true;
+            }
+            if progress.cancelled() {
+                let at = cancelled_at.get().unwrap_or_else(Instant::now);
+                cancelled_at.set(Some(at));
+                if at.elapsed() > CANCEL_GRACE {
+                    eprintln!("neutron: cancelled");
+                    std::process::exit(1);
+                }
+            }
+            false
+        });
         worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
@@ -128,7 +154,8 @@ mod imp {
                     app.sendEvent(&event);
                 }
             });
-            if !window.isVisible() {
+            // Closed, not merely hidden with the app.
+            if !window.isVisible() && !app.isHidden() {
                 progress.cancel();
             }
             bar.setDoubleValue(progress.fraction());
@@ -147,7 +174,7 @@ mod imp {
     use super::Progress;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT};
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, GetSysColorBrush, SetBkMode, COLOR_WINDOW, DEFAULT_GUI_FONT, HDC, TRANSPARENT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_PROGRESS_CLASS, INITCOMMONCONTROLSEX, PBM_SETPOS, PBM_SETRANGE32};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -168,6 +195,14 @@ mod imp {
             // Closing cancels; the window goes away once the work stops.
             CLOSED.store(true, Ordering::SeqCst);
             return 0;
+        }
+        if msg == WM_CTLCOLORSTATIC {
+            // The label on the window's own background, not grey.
+            // SAFETY: for this message wparam is the label's device context.
+            unsafe {
+                SetBkMode(wparam as HDC, TRANSPARENT as _);
+                return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+            }
         }
         // SAFETY: the arguments are the ones Windows passed in.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -260,11 +295,20 @@ mod imp {
             return;
         };
         let mut stdin = child.stdin.take().expect("piped");
+        let started = std::time::Instant::now();
         let (mut percent, mut shown) = (u64::MAX, String::new());
         while !finished() {
             // zenity exits only when the user closes or cancels it: it is
-            // never sent 100, which would let it close by itself.
+            // never sent 100, which would let it close by itself. An exit
+            // right away is zenity failing, such as with a stale DISPLAY:
+            // then there is no window, and the work goes on without one.
             if matches!(child.try_wait(), Ok(Some(_))) {
+                if started.elapsed() < std::time::Duration::from_secs(2) {
+                    while !finished() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    return;
+                }
                 progress.cancel();
             }
             let p = ((progress.fraction() * 100.0) as u64).min(99);

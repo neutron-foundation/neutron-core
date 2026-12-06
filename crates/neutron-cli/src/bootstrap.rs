@@ -103,6 +103,7 @@ pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Res
         notify_user(&particle.name, &particle.id, &format!("Setting up {}", particle.name), "Waiting for another app's download to finish.");
         lock.lock().map_err(|e| e.to_string())?;
     }
+    sweep_stale_work(&state.join("work"));
     needs.retain(|reqs| store.resolve(reqs).is_none());
     if needs.is_empty() {
         return Ok(());
@@ -146,7 +147,11 @@ pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Res
             window.set_text(&format!("Downloading {what}"));
             let mut report = |done: u64, total: u64| {
                 window.set(done, total);
-                window.set_text(&format!("Downloading {what}: {} of {} MB", done / 1_000_000, mb(total)));
+                if done < total {
+                    window.set_text(&format!("Downloading {what}: {} of {} MB", done / 1_000_000, mb(total)));
+                } else {
+                    window.set_text(&format!("Installing {what}"));
+                }
                 !window.cancelled()
             };
             let recorded = channel.trusted.then_some(name.as_str());
@@ -158,7 +163,26 @@ pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Res
             if !channel.trusted {
                 record_source(&root, &format!("{}-{}", release.engine, release.version), &source).map_err(|e| format!("recording where {what} came from: {e}"))?;
             }
+            // Closed while verifying or installing: the core stays, for
+            // the next start, but this one does not go on.
+            if window.cancelled() {
+                return Err(format!("{} was not started: the window was closed", particle.name));
+            }
         }
         Ok(())
     })
+}
+
+/// Removes what an install that was killed (such as after a cancelled,
+/// stalled download) left in the work directory. Only entries older than
+/// any download may run, so a running `neutron update`'s are left alone.
+fn sweep_stale_work(work: &Path) {
+    let Ok(entries) = fs::read_dir(work) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 2 * 60 * 60);
+        if old {
+            let path = entry.path();
+            let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        }
+    }
 }

@@ -325,9 +325,8 @@ pub fn install_core_with(
     }
     let installed = store.install_dir(&extracted, root)?;
     if let Some(channel) = channel {
-        crate::policy::record_channel(root, &release.label(), channel)?;
         // A channel the user chose installed it, not a package's.
-        crate::sources::forget_source(root, &release.label())?;
+        crate::policy::record_channel(root, &release.label(), channel)?;
     }
     Ok(installed)
 }
@@ -401,6 +400,31 @@ mod tests {
         let f = download_verified(&a, &work).unwrap();
         assert_eq!(fs::read(f.path()).unwrap(), b"hello");
         drop(f);
+        assert!(leftovers(&work).is_empty());
+    }
+
+    #[test]
+    fn reports_progress_and_stops_when_cancelled() {
+        let tmp = tempdir();
+        // Three chunks of the 64 KiB read buffer.
+        let bytes = vec![7u8; 3 * 64 * 1024];
+        let a = archive_for(&tmp, "a.bin", &bytes);
+        let work = tmp.join("work");
+        let mut seen = Vec::new();
+        download_verified_with(&a, &work, &mut |done, total| {
+            seen.push((done, total));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.last(), Some(&(bytes.len() as u64, bytes.len() as u64)));
+        assert!(seen.len() >= 2 && seen.windows(2).all(|w| w[0].0 < w[1].0), "{seen:?}");
+        let mut calls = 0;
+        let r = download_verified_with(&a, &work, &mut |_, _| {
+            calls += 1;
+            false
+        });
+        assert!(matches!(r, Err(Error::Cancelled)));
+        assert_eq!(calls, 1);
         assert!(leftovers(&work).is_empty());
     }
 

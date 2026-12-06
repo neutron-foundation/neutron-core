@@ -228,7 +228,7 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
 
     // `neutron update` keeps it updated from the app's channel, without a
     // channel of the user's: a patch goes in, and the core the app's
-    // channel revokes (its own) is rolled back and revoked.
+    // channel marks insecure (its own) is rolled back.
     let update = |url: Option<(&Path, &str)>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_neutron"));
         cmd.arg("update").env("NEUTRON_CORES", env.dir.join("cores")).env("NEUTRON_DATA", env.dir.join("data")).env("NEUTRON_UPDATE_ALLOW_FILE", "1");
@@ -245,8 +245,8 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("install chromium-156.0.2.1"), "{}", text(&out));
     assert_eq!(env.installed(), ["chromium-156.0.2.1"]);
-    let list: Vec<String> = serde_json::from_slice(&fs::read(env.dir.join("cores/revoked.json")).unwrap()).unwrap();
-    assert_eq!(list, ["chromium-156.0.1.1"]);
+    // Removed, but not revoked: revoked.json is shared by every channel.
+    assert!(!env.dir.join("cores/revoked.json").exists());
     let sources: Value = serde_json::from_slice(&fs::read(env.dir.join("cores/sources.json")).unwrap()).unwrap();
     assert!(sources.get("chromium-156.0.2.1").is_some(), "{sources}");
 
@@ -278,4 +278,97 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("removed unused chromium-156.0.2.1"), "{}", text(&out));
     assert_eq!(env.installed(), ["chromium-156.0.4.1", "chromium-156.0.5.1"]);
+}
+
+/// Two apps with their own channels: one app's channel neither replaces,
+/// claims, revokes, nor removes the other's core, even when it lists the
+/// same version.
+#[test]
+fn app_channels_touch_only_their_own_cores() {
+    let env = Env::new();
+    let b_server = env.dir.join("server-b");
+    fs::create_dir_all(&b_server).unwrap();
+    let b_key = SecretKey::generate();
+    let particle = |name: &str, range: &str, server: &Path, key: &SecretKey| {
+        let dir = env.dir.join(name);
+        fs::create_dir_all(dir.join("app")).unwrap();
+        let id = format!("dev.neutron.test.{name}");
+        fs::write(dir.join("particle.json"), json!({ "id": id, "name": name, "version": "1.0.0", "engine": { "chromium": range } }).to_string()).unwrap();
+        let channel = json!({ "url": file_url(server), "keys": [key.public().to_hex()], "channel": "stable" });
+        fs::write(dir.join(".neutron-channel.json"), channel.to_string()).unwrap();
+        dir
+    };
+    let a = particle("a", "~156.0.1", &env.dir.join("server"), &env.key);
+    let b = particle("b", "~156.0.2", &b_server, &b_key);
+    let neutron = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_neutron"))
+            .args(args)
+            .env("NEUTRON_CORES", env.dir.join("cores"))
+            .env("NEUTRON_DATA", env.dir.join("data"))
+            .env_remove("NEUTRON_UPDATE_URL")
+            .env("NEUTRON_UPDATE_ALLOW_FILE", "1")
+            .output()
+            .unwrap()
+    };
+    let start = |p: &Path| neutron(&["run", p.to_str().unwrap(), "--install-cores"]);
+    let owner = |name: &str| {
+        let sources: Value = serde_json::from_slice(&fs::read(env.dir.join("cores/sources.json")).unwrap()).unwrap();
+        sources[name]["url"].as_str().map(str::to_owned)
+    };
+
+    env.publish(1, vec![env.core_release("156.0.1.1", false)]);
+    let now = unix_now();
+    let m = json!({ "format": 1, "channel": "stable", "serial": 1, "issued": now - 60, "expires": now + 86_400, "cores": [env.core_release("156.0.2.1", false)] });
+    let bytes = serde_json::to_vec(&m).unwrap();
+    fs::write(b_server.join("stable.json"), &bytes).unwrap();
+    fs::write(b_server.join("stable.json.sig"), sign_manifest(&bytes, &[&b_key])).unwrap();
+    start(&a);
+    start(&b);
+    assert_eq!(env.installed(), ["chromium-156.0.1.1", "chromium-156.0.2.1"]);
+    assert_eq!(owner("chromium-156.0.2.1"), Some(file_url(&b_server)));
+
+    // A's channel lists B's version too: A does not replace or claim it.
+    env.publish(2, vec![env.core_release("156.0.1.1", false), env.core_release("156.0.2.1", false)]);
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("not doing install chromium-156.0.2.1"), "{}", text(&out));
+    assert_eq!(owner("chromium-156.0.2.1"), Some(file_url(&b_server)));
+
+    // A marks both insecure: only A's own core goes, and nothing is revoked
+    // for B, whose app still starts.
+    let insecure = |v: &str| {
+        let mut r = env.core_release(v, false);
+        r["insecure"] = true.into();
+        r
+    };
+    env.publish(3, vec![insecure("156.0.1.1"), insecure("156.0.2.1")]);
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("removed insecure chromium-156.0.1.1"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.2.1"]);
+    assert!(!env.dir.join("cores/revoked.json").exists());
+    let out = start(&b);
+    assert!(!text(&out).contains("no installed core"), "{}", text(&out));
+
+    // The user's channel still speaks for every core: it reports and
+    // revokes an app's core it marks insecure.
+    let official = env.dir.join("official");
+    fs::create_dir_all(&official).unwrap();
+    let key = SecretKey::generate();
+    let m = json!({ "format": 1, "channel": "stable", "serial": 1, "issued": now - 60, "expires": now + 86_400, "cores": [insecure("156.0.2.1")] });
+    let bytes = serde_json::to_vec(&m).unwrap();
+    fs::write(official.join("stable.json"), &bytes).unwrap();
+    fs::write(official.join("stable.json.sig"), sign_manifest(&bytes, &[&key])).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_neutron"))
+        .arg("update")
+        .env("NEUTRON_CORES", env.dir.join("cores"))
+        .env("NEUTRON_DATA", env.dir.join("data"))
+        .env("NEUTRON_UPDATE_URL", file_url(&official))
+        .env("NEUTRON_UPDATE_KEYS", key.public().to_hex())
+        .env("NEUTRON_UPDATE_ALLOW_FILE", "1")
+        .output()
+        .unwrap();
+    assert!(text(&out).contains("insecure chromium-156.0.2.1"), "{}", text(&out));
+    let list: Vec<String> = serde_json::from_slice(&fs::read(env.dir.join("cores/revoked.json")).unwrap()).unwrap();
+    assert_eq!(list, ["chromium-156.0.2.1"]);
 }
