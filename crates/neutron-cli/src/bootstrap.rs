@@ -12,17 +12,23 @@
 //! { "url": "https://releases.example/neutron", "keys": ["<64 hex>"], "channel": "stable" }
 //! ```
 //!
-//! A package's channel speaks only for its own installs: it records no
-//! revocations and no channel for `neutron update`, and its anti-rollback
-//! state is kept apart from every other channel's.
+//! A package's channel speaks only for its own installs: its manifests
+//! revoke nothing machine-wide, and its anti-rollback state is kept apart
+//! from every other channel's. The cores it installs are recorded with it
+//! (`neutron_update::record_source`), so `neutron update` keeps them
+//! updated from it.
+//!
+//! The download shows a progress window (`neutron_launcher::progress`);
+//! closing it cancels the start.
 
 use crate::update::Source;
 use neutron_launcher::particle::Particle;
-use neutron_launcher::{notify_user, runtime_requirement};
+use neutron_launcher::{notify_user, progress, runtime_requirement};
 use neutron_manager::{EngineRequirement, Store};
-use neutron_update::{current_platform, fetch_manifest, install_core, record_revocations, select_for_requirement, unix_now, MachineId};
+use neutron_update::{
+    current_platform, fetch_manifest, install_core_with, record_revocations, record_source, select_for_requirement, unix_now, Error, MachineId, PackageSource,
+};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
@@ -39,8 +45,14 @@ struct Channel {
     source: Source,
     name: String,
     /// From the environment, which the user set: its manifests may revoke
-    /// cores machine-wide and `neutron update` may follow it.
+    /// cores machine-wide, and its cores are recorded as from its channel.
     trusted: bool,
+}
+
+impl Channel {
+    fn package_source(&self) -> PackageSource {
+        PackageSource::new(self.source.url.clone(), self.source.keys.iter().map(|k| k.to_hex()), self.name.clone())
+    }
 }
 
 fn channel_for(particle_dir: &Path, package: bool) -> Result<Option<Channel>, String> {
@@ -63,15 +75,6 @@ fn channel_for(particle_dir: &Path, package: bool) -> Result<Option<Channel>, St
     }
     let source = Source::new(url.into(), keys, &path.display().to_string())?;
     Ok(Some(Channel { source, name: name.into(), trusted: false }))
-}
-
-/// Names this channel's anti-rollback state: the same channel name on
-/// another server or with other keys is another channel.
-fn state_name(channel: &Channel) -> String {
-    let mut keys: Vec<String> = channel.source.keys.iter().map(|k| k.to_hex()).collect();
-    keys.sort();
-    let id = Sha256::digest(format!("{}\0{}\0{}", channel.source.url, keys.join(","), channel.name));
-    format!("{}.{}.state.json", channel.name, &hex::encode(id)[..16])
 }
 
 /// Installs the cores the particle needs and lacks. Without a channel, or
@@ -108,7 +111,8 @@ pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Res
     let machine = MachineId::load_or_create(&state.join("machine-id")).map_err(|e| format!("machine ID: {e}"))?;
     let platform = current_platform();
     let name = &channel.name;
-    let manifest = fetch_manifest(&channel.source.manifest_url(name), &channel.source.keys, name, unix_now(), &state.join(state_name(&channel)))
+    let source = channel.package_source();
+    let manifest = fetch_manifest(&source.manifest_url(), &channel.source.keys, name, unix_now(), &state.join(source.state_name()))
         .map_err(|e| format!("release channel {name}: {e}"))?;
     if channel.trusted {
         record_revocations(&root, &manifest).map_err(|e| format!("recording revocations: {e}"))?;
@@ -116,6 +120,7 @@ pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Res
     // Never install a release any store has revoked, whoever signed this
     // manifest.
     let revoked: Vec<String> = store.roots.iter().flat_map(|r| neutron_manager::revoked(r)).collect();
+    let mut releases = Vec::new();
     for reqs in needs {
         let release = reqs
             .iter()
@@ -124,13 +129,36 @@ pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Res
                 let wanted: Vec<String> = reqs.iter().map(|r| format!("{} {}", r.engine, r.range)).collect();
                 format!("release channel {name} has no core for {} on {platform}", wanted.join(" or "))
             })?;
-        let size = release.archives[platform].size;
-        let what = format!("{} {} ({} MB)", release.engine, release.version, size.div_ceil(1_000_000));
-        eprintln!("neutron: {} needs {what}; downloading it", particle.name);
-        notify_user(&particle.name, &particle.id, &format!("Setting up {}", particle.name), &format!("Downloading {what}. {} starts when it is done.", particle.name));
-        let recorded = channel.trusted.then_some(name.as_str());
-        install_core(store, &root, release, recorded, platform, &state.join("work"))
-            .map_err(|e| format!("installing {}-{}: {e}", release.engine, release.version))?;
+        releases.push(release);
     }
-    Ok(())
+
+    let title = format!("Setting up {}", particle.name);
+    let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+    if !progress::available() {
+        let what: Vec<String> = releases.iter().map(|r| format!("{} {} ({} MB)", r.engine, r.version, mb(r.archives[platform].size))).collect();
+        notify_user(&particle.name, &particle.id, &title, &format!("Downloading {}. {} starts when it is done.", what.join(" and "), particle.name));
+    }
+    progress::run(&title, |window| {
+        for release in releases {
+            let what = format!("{} {}", release.engine, release.version);
+            eprintln!("neutron: {} needs {what} ({} MB); downloading it", particle.name, mb(release.archives[platform].size));
+            window.set(0, 1);
+            window.set_text(&format!("Downloading {what}"));
+            let mut report = |done: u64, total: u64| {
+                window.set(done, total);
+                window.set_text(&format!("Downloading {what}: {} of {} MB", done / 1_000_000, mb(total)));
+                !window.cancelled()
+            };
+            let recorded = channel.trusted.then_some(name.as_str());
+            match install_core_with(store, &root, release, recorded, platform, &state.join("work"), &mut report) {
+                Ok(_) => {}
+                Err(Error::Cancelled) => return Err(format!("{} was not started: the download of {what} was cancelled", particle.name)),
+                Err(e) => return Err(format!("installing {}-{}: {e}", release.engine, release.version)),
+            }
+            if !channel.trusted {
+                record_source(&root, &format!("{}-{}", release.engine, release.version), &source).map_err(|e| format!("recording where {what} came from: {e}"))?;
+            }
+        }
+        Ok(())
+    })
 }

@@ -9,9 +9,11 @@ mod fetch;
 mod keys;
 mod manifest;
 mod policy;
+mod sources;
 mod usage;
 
-pub use fetch::{download_verified, extract_tar_gz, fetch_bytes, fetch_manifest, install_core, install_particle};
+pub use fetch::{download_verified, download_verified_with, extract_tar_gz, fetch_bytes, fetch_manifest, install_core, install_core_with, install_particle};
+pub use sources::{core_source, record_source, sources_in_use, PackageSource, SOURCES_FILE};
 pub use keys::{sign_manifest, PublicKey, SecretKey};
 pub use manifest::{
     accept_manifest, allow_file_urls, load_last_seen, verify_manifest, Archive, CoreRelease, LastSeen, Manifest, ParticleRelease,
@@ -19,7 +21,7 @@ pub use manifest::{
 };
 pub use policy::{
     apply_action, channels_in_use, core_channel, current_platform, in_rollout, insecure_installed, major, plan_core_updates,
-    record_revocations, rollout_bucket, select_core, select_for_requirement, CHANNELS_FILE,
+    record_revocations, record_revocations_for, rollout_bucket, select_core, select_for_requirement, CHANNELS_FILE,
     Action, InsecureCore, MachineId,
 };
 pub use usage::{collect_garbage, gc_candidates, read_usage, record_use, usage_file, GcReport, GC_AGE};
@@ -54,6 +56,8 @@ pub enum Error {
     Insecure { release: String, advisory: Option<String> },
     NoArchive { release: String, platform: String },
     InvalidParticleId(String),
+    /// The caller's progress callback asked to stop.
+    Cancelled,
     Io(io::Error),
 }
 
@@ -80,6 +84,7 @@ impl fmt::Display for Error {
             },
             Error::NoArchive { release, platform } => write!(f, "{release} has no archive for {platform}"),
             Error::InvalidParticleId(id) => write!(f, "invalid particle ID {id:?}"),
+            Error::Cancelled => write!(f, "cancelled"),
             Error::Io(e) => write!(f, "{e}"),
         }
     }

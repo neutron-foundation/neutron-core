@@ -161,8 +161,11 @@ neutron update [--channel stable] [--root DIR] [--dry-run]
 One pass, in order:
 
 1. Fetch and verify `<URL>/<channel>.json` and its `.sig`, then do the same for every other channel an installed core came from (`channels_in_use`).
-2. For each manifest: add its revocations to `revoked.json`, print installed insecure cores with their advisory, then plan and apply installs and rollbacks into `--root` (default: the first store root).
+2. For each manifest: add its revocations to `revoked.json`, print installed insecure cores with their advisory, then plan and apply installs and rollbacks into `--root` (default: the first store root). Cores an app's channel installed (in `sources.json`) take no part: the user's channels neither update, roll back, nor plan beside them.
 3. Collect garbage with the chosen channel's manifest. It is skipped when that manifest could not be fetched; a core in use by a running particle is reported and retried next time.
+4. For each app channel in `sources.json`: fetch and verify its manifest with its own keys and state, add to `revoked.json` only its insecure releases that it installed, and plan and apply updates and rollbacks over only its own cores, into the per-user store. Cores it installs are recorded with it.
+
+Without `NEUTRON_UPDATE_URL`, `neutron update` runs only step 4, and fails as before when no app channel installed anything. A channel the user chose that installs a core an app's channel had installed takes it over.
 
 State (`machine-id`, `<channel>.state.json`, and the download work directory) lives in `<root>/.neutron-update`, so the per-machine store's state is as protected as its cores. `--dry-run` fetches and verifies but changes nothing. Every failed step is printed and the command exits with 1; later steps still run. `NEUTRON_UPDATE_ALLOW_FILE=1` allows `file://` URLs for local mirrors and tests.
 
@@ -174,9 +177,11 @@ Before `neutron run` starts a particle, it checks that an installed core satisfi
 
 1. The channel is `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS` (channel `stable`) when set. Otherwise, with `neutron run --install-cores`, which apps made by `neutron build` pass, it is the particle's `.neutron-channel.json`. `neutron build --update-url URL --update-key HEX` writes that file into every package: `{ "url": "https://...", "keys": ["<hex>"], "channel": "stable" }`. `neutron build` accepts only `https://` URLs. Without a channel, or without a per-user store (no home directory), nothing is installed and the launcher reports the missing core.
 2. Under a lock in the per-user store root (`neutron_manager::user_root`: the last `NEUTRON_CORES` entry, or the default per-user directory), so two particles starting at once download a core once, it checks again. A particle that has to wait shows a notification. Then it fetches and verifies the manifest as `neutron update` does.
-3. It installs the newest release in the requirement's range that is not insecure, not listed in any store root's `revoked.json`, and has an archive for this platform, trying the particle's engines in order of preference. Releases whose rollout includes this machine come first; when none does, the newest with a rollout above 0, so the particle can still start. A desktop notification says what is being downloaded.
+3. It installs the newest release in the requirement's range that is not insecure, not listed in any store root's `revoked.json`, and has an archive for this platform, trying the particle's engines in order of preference. Releases whose rollout includes this machine come first; when none does, the newest with a rollout above 0, so the particle can still start.
 
-A package's channel speaks only for its own install, because the package chose its keys. Its manifests revoke nothing in `revoked.json`, its cores get no entry in `channels.json` (so `neutron update` treats them as installed by hand), and its anti-rollback state is kept in a file named after the channel's URL and keys, so one package's serial numbers never block another's. A channel from the environment is the user's choice and is treated like `neutron update`'s.
+While it downloads, a window titled "Setting up <name>" shows what is downloading and a progress bar: an AppKit window on macOS, a Win32 window on Windows, and `zenity --progress` on Linux when a display and zenity are present. Closing the window cancels the download, and the particle does not start. Where no window can be shown, a desktop notification says what is being downloaded instead. `cargo run -p neutron-launcher --example progress` shows the window with a simulated download.
+
+A package's channel speaks only for the cores it installed, because the package chose its keys. Each such core is recorded in its store root's `sources.json` with the channel's URL, keys, and name. The channel's anti-rollback state is kept in a file named after its URL, keys, and name, so one package's serial numbers never block another's. A channel from the environment is the user's choice and is treated like `neutron update`'s: its cores are recorded in `channels.json`, and its revocations apply to every core.
 
 Cores go to the per-user store, so installing needs no administrator rights, and every later particle on the machine shares them. Any failure stops the start; an app started from a package shows it as a notification, since it has no terminal.
 
@@ -187,5 +192,5 @@ Cores go to the per-user store, so installing needs no administrator rights, and
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
 - There is no official release server or signing key; `neutron update` takes both from the environment, packages from `neutron build --update-url`, and nothing runs `neutron update` on a schedule.
 - The first-start download shows a notification, not a progress window.
-- Cores installed at first start from a package's channel are not updated afterwards: `neutron update` follows only its own channel, and defaults to the first (per-machine) store root.
+- Garbage collection runs only with the user's channel; an app channel's old cores stay until a pass with `NEUTRON_UPDATE_URL`.
 - A package's channel can add cores to the per-user store, and the user's other particles may then run them. A package's own code can already write there as the user, so this grants nothing new, but it is why per-machine cores come first in the search order.

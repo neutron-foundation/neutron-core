@@ -4,6 +4,7 @@
 #   win-input.ps1 clickmenu <title> <index>   clicks a top-level item of the window's menu bar
 #   win-input.ps1 clickclient <title> <x> <y> clicks at a point of the window's client area, in pixels
 #   win-input.ps1 shot <png path>             screenshots the primary screen
+#   win-input.ps1 close <class> <title>       sends a window WM_CLOSE, as its close button does
 param([string]$Command, [string]$Arg1, [string]$Arg2)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -22,6 +23,7 @@ public static class NeutronInput {
   [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
   [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr menu, uint item, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
   public struct POINT { public int X, Y; }
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
@@ -89,6 +91,12 @@ switch ($Command) {
     $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $bmp.Save($Arg1, [System.Drawing.Imaging.ImageFormat]::Png)
     'saved'
+  }
+  'close' {
+    $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)
+    if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
+    [NeutronInput]::PostMessageW($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    'closed'
   }
   default { throw "unknown command $Command" }
 }
