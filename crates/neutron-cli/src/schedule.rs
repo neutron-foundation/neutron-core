@@ -412,9 +412,25 @@ mod imp {
         }
     }
 
+    /// What the task runs. A console program, such as the `neutron.exe`
+    /// command, would open a console window on each run, so it runs inside
+    /// a headless console host instead; a GUI program, such as a packaged
+    /// app's launcher, runs as it is.
+    pub(super) fn action(exe: &Path) -> Result<(String, String), String> {
+        let args = "update --scheduled";
+        let bytes = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        if !crate::build::is_console_program(&bytes) {
+            return Ok((exe.to_string_lossy().into_owned(), args.into()));
+        }
+        let windows = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let conhost = Path::new(&windows).join("System32").join("conhost.exe");
+        // Windows paths cannot contain quotes, so quoting the path is enough.
+        Ok((conhost.to_string_lossy().into_owned(), format!("--headless \"{}\" {args}", exe.display())))
+    }
+
     /// A task for the current user, run while they are logged on: every
     /// few hours, as soon as possible after a missed run, on battery too.
-    pub(super) fn task_xml(exe: &Path) -> String {
+    pub(super) fn task_xml(command: &str, arguments: &str) -> String {
         format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -437,18 +453,20 @@ mod imp {
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
-    <Exec><Command>{exe}</Command><Arguments>update --scheduled</Arguments></Exec>
+    <Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec>
   </Actions>
 </Task>
 "#,
-            exe = xml(&exe.to_string_lossy()),
+            command = xml(command),
+            arguments = xml(arguments),
         )
     }
 
     pub fn install(exe: &Path) -> Result<(), String> {
         // schtasks reads task XML as UTF-16.
         let mut bytes = vec![0xff, 0xfe];
-        bytes.extend(task_xml(exe).encode_utf16().flat_map(u16::to_le_bytes));
+        let (command, arguments) = action(exe)?;
+        bytes.extend(task_xml(&command, &arguments).encode_utf16().flat_map(u16::to_le_bytes));
         let file = tempfile_path();
         std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
         let made = run(Command::new("schtasks").args(["/Create", "/F", "/TN", &task_name(), "/XML"]).arg(&file));

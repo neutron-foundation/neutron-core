@@ -256,6 +256,14 @@ fn nsis(s: &str) -> String {
 /// does, so starting it opens no console window. Returns its machine type
 /// (such as 0x8664 for x64), or None if it is not a PE.
 fn make_gui_program(exe: &mut [u8]) -> Option<u16> {
+    let (pe, at) = subsystem_offset(exe)?;
+    exe[at..at + 2].copy_from_slice(&2u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_GUI
+    Some(u16::from_le_bytes([exe[pe + 4], exe[pe + 5]]))
+}
+
+/// Where a Windows executable's PE header and its subsystem field are, or
+/// None if it is not a PE.
+pub(crate) fn subsystem_offset(exe: &[u8]) -> Option<(usize, usize)> {
     let pe = u32::from_le_bytes(exe.get(0x3c..0x40)?.try_into().unwrap()) as usize;
     // The subsystem is 68 bytes into the optional header, which follows the
     // 4-byte signature and the 20-byte file header, in PE32 and PE32+ alike.
@@ -263,8 +271,14 @@ fn make_gui_program(exe: &mut [u8]) -> Option<u16> {
     if exe.len() < at + 2 || &exe[..2] != b"MZ" || exe.get(pe..pe + 4) != Some(b"PE\0\0") {
         return None;
     }
-    exe[at..at + 2].copy_from_slice(&2u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_GUI
-    Some(u16::from_le_bytes([exe[pe + 4], exe[pe + 5]]))
+    Some((pe, at))
+}
+
+/// Whether a Windows executable is a console program, which opens a console
+/// window when started outside one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_console_program(exe: &[u8]) -> bool {
+    subsystem_offset(exe).is_some_and(|(_, at)| u16::from_le_bytes([exe[at], exe[at + 1]]) == 3) // IMAGE_SUBSYSTEM_WINDOWS_CUI
 }
 
 /// Stages `<name>.exe`, a GUI-program copy of the launcher, and the particle

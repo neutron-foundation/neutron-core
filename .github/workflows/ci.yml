@@ -189,6 +189,27 @@ jobs:
             echo "$r" | grep -Eq "Last Result: +0$"
             $n schedule remove
             if schtasks //Query //TN "$task" >/dev/null 2>&1; then exit 1; fi
+
+            # A scheduled run of the console neutron.exe opens no console
+            # window. A saved channel on an address that never answers keeps
+            # each run going for its 30 s connect timeout, so the watcher sees
+            # it. The control task runs neutron.exe directly and must open one,
+            # which proves the watcher would see a window.
+            watch() { powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/win-input.ps1 consoles 12 neutron | tr -d '\r'; }
+            stop() { taskkill //F //IM neutron.exe >/dev/null 2>&1 || true; sleep 1; }
+            exe=$(cygpath -w "$PWD/target/release/neutron.exe")
+            NEUTRON_UPDATE_URL=https://10.255.255.1/ch NEUTRON_UPDATE_KEYS=5866666666666666666666666666666666666666666666666666666666666666 $n schedule install
+            schtasks //Query //TN "$task" //V //FO LIST | tr -d '\r' | grep "Task To Run" | grep -q "conhost.exe --headless"
+            powershell -NoProfile -Command "Register-ScheduledTask -TaskName 'Neutron Console Control' -Action (New-ScheduledTaskAction -Execute '$exe' -Argument 'update --scheduled') -Principal (New-ScheduledTaskPrincipal -UserId \$env:USERNAME -LogonType Interactive) | Out-Null"
+            watch > "$RUNNER_TEMP/control.txt" & sleep 4; schtasks //Run //TN "Neutron Console Control"; wait
+            stop
+            watch > "$RUNNER_TEMP/headless.txt" & sleep 4; schtasks //Run //TN "$task"; wait
+            stop
+            schtasks //Delete //F //TN "Neutron Console Control"
+            $n schedule remove
+            read c0 c1 cp < "$RUNNER_TEMP/control.txt"; read h0 h1 hp < "$RUNNER_TEMP/headless.txt"
+            echo "control: consoles $c0 -> $c1, neutron processes $cp; headless: consoles $h0 -> $h1, neutron processes $hp"
+            [ "$cp" -ge 1 ] && [ "$c1" -gt "$c0" ] && [ "$hp" -ge 1 ] && [ "$h1" -eq "$h0" ]
             ;;
           esac
           # The user's channel is saved with the schedule, and forgotten by remove.

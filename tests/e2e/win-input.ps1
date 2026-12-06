@@ -9,6 +9,8 @@
 #   win-input.ps1 movestate <class> <title>   prints "moving" while the window's thread runs the move loop, else "idle"
 #   win-input.ps1 childtext <class> <title> <child class>  prints the text of the window's first child of that class
 #   win-input.ps1 postkey <class> <title> <vk>  posts a key press and release to the window
+#   win-input.ps1 consoles <seconds> <process>  watches for that long and prints "<visible console
+#                                               windows at the start> <most seen> <most <process> processes seen>"
 param([string]$Command, [string]$Arg1, [string]$Arg2, [string]$Arg3)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -34,6 +36,7 @@ public static class NeutronInput {
   [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
   public struct POINT { public int X, Y; }
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
 }
 '@
@@ -139,6 +142,29 @@ switch ($Command) {
     if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
     [NeutronInput]::PostMessageW($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     'closed'
+  }
+  'consoles' {
+    # Console windows: the classic host's and Windows Terminal's.
+    function Count-Consoles {
+      $n = 0
+      foreach ($cls in 'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS') {
+        $h = [IntPtr]::Zero
+        while (($h = [NeutronInput]::FindWindowExW([IntPtr]::Zero, $h, $cls, [NullString]::Value)) -ne [IntPtr]::Zero) {
+          if ([NeutronInput]::IsWindowVisible($h)) { $n++ }
+        }
+      }
+      $n
+    }
+    $start = Count-Consoles
+    $most = $start
+    $procs = 0
+    $end = (Get-Date).AddSeconds([double]$Arg1)
+    while ((Get-Date) -lt $end) {
+      $most = [Math]::Max($most, (Count-Consoles))
+      $procs = [Math]::Max($procs, @(Get-Process -Name $Arg2 -ErrorAction SilentlyContinue).Count)
+      Start-Sleep -Milliseconds 50
+    }
+    "$start $most $procs"
   }
   default { throw "unknown command $Command" }
 }
