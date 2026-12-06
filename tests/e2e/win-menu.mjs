@@ -32,7 +32,10 @@ writeFileSync(
 const host = startHost(hostExe, ['--neutron-particle=dev.neutron.e2e.winmenu', `--neutron-profile=${join(work, 'profile')}`, '--neutron-name=Menu Test', `--neutron-content=${work}`])
 const { request, waitEvent, messages } = host
 const clicks = () => messages.filter((m) => m.event === 'menu.clicked')
-const nextClick = async (count, ms = 5000) => {
+// Runs act, then resolves with the first menu.clicked after it, or null.
+const clickAfter = async (act, ms = 5000) => {
+	const count = clicks().length
+	act()
 	for (let t = 0; t < ms && clicks().length <= count; t += 100) await sleep(100)
 	return clicks()[count]?.params ?? null
 }
@@ -67,15 +70,15 @@ try {
 	await evaluate(`document.getElementById('field').focus(); keys.length = 0; 1`)
 
 	// Keys while the page has focus reach the host through AcceleratorKeyPressed.
-	keys(VK.CTRL, VK.SHIFT, VK.N)
-	const pressed = await nextClick(0)
+	const pressed = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.N))
 	report(pressed?.id === 'new' && pressed.windowId === windowId, 'pressing Ctrl+Shift+N chooses New Chat', JSON.stringify(pressed))
 	const seen = await evaluate(`keys.join(' ')`)
 	report(!/ctrl\+shift\+n/.test(seen ?? ''), 'the page does not also get the accelerator', `page saw: ${seen}`)
 
-	keys(VK.CTRL, VK.SHIFT, VK.K)
-	const hidden = await nextClick(1)
+	const hidden = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.K))
 	report(hidden?.id === 'secret', "a hidden item's accelerator still chooses it", JSON.stringify(hidden))
+	const again = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.N))
+	report(again?.id === 'new', 'pressing Ctrl+Shift+N again chooses New Chat again', JSON.stringify(again))
 
 	// The mouse opens File in the menu bar; the keyboard picks its first item.
 	input('focus', title)
@@ -84,18 +87,19 @@ try {
 	if (screenshot) input('shot', screenshot)
 	keys(VK.DOWN)
 	await sleep(200)
-	keys(VK.ENTER)
-	const chosen = await nextClick(2)
+	const chosen = await clickAfter(() => keys(VK.ENTER))
 	report(chosen?.id === 'new' && chosen.windowId === windowId, 'choosing New Chat from the open menu sends menu.clicked', JSON.stringify(chosen))
 
 	// The Select All role presses Ctrl+A in the page.
 	input('focus', title)
 	await evaluate(`const f = document.getElementById('field'); f.focus(); f.setSelectionRange(0, 0); 1`)
+	await evaluate(`keys.length = 0; 1`)
+	const before = clicks().length
 	await request('test.clickAppMenu', { path: [1, 2] })
 	await sleep(500)
-	const selection = await evaluate(`const f = document.getElementById('field'); f.selectionStart + ':' + f.selectionEnd`)
-	report(selection === '0:9', 'the Select All role selects the text in the page', selection)
-	report(clicks().length === 3, 'roles are never reported as clicks', JSON.stringify(clicks().map((m) => m.params)))
+	const selection = await evaluate(`const f = document.getElementById('field'); f.selectionStart + ':' + f.selectionEnd + ' keys: ' + keys.join(' ')`)
+	report(selection?.startsWith('0:9'), 'the Select All role selects the text in the page', selection)
+	report(clicks().length === before, 'roles are never reported as clicks', JSON.stringify(clicks().slice(before).map((m) => m.params)))
 } catch (e) {
 	report(false, 'the run crashed', e.stack)
 } finally {
