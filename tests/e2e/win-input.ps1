@@ -5,7 +5,11 @@
 #   win-input.ps1 clickclient <title> <x> <y> clicks at a point of the window's client area, in pixels
 #   win-input.ps1 shot <png path>             screenshots the primary screen
 #   win-input.ps1 close <class> <title>       sends a window WM_CLOSE, as its close button does
-param([string]$Command, [string]$Arg1, [string]$Arg2)
+#   win-input.ps1 sysmove <class> <title>     starts moving the window with the keyboard, as Alt+Space, Move does
+#   win-input.ps1 movestate <class> <title>   prints "moving" while the window's thread runs the move loop, else "idle"
+#   win-input.ps1 childtext <class> <title> <child class>  prints the text of the window's first child of that class
+#   win-input.ps1 postkey <class> <title> <vk>  posts a key press and release to the window
+param([string]$Command, [string]$Arg1, [string]$Arg2, [string]$Arg3)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type @'
@@ -24,6 +28,10 @@ public static class NeutronInput {
   [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr menu, uint item, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public struct GUITHREADINFO { public int cbSize; public uint flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public RECT caretRect; }
+  [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
   public struct POINT { public int X, Y; }
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
@@ -91,6 +99,40 @@ switch ($Command) {
     $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $bmp.Save($Arg1, [System.Drawing.Imaging.ImageFormat]::Png)
     'saved'
+  }
+  'sysmove' {
+    $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)
+    if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
+    # WM_SYSCOMMAND, SC_MOVE
+    [NeutronInput]::PostMessageW($h, 0x112, [IntPtr]0xF010, [IntPtr]::Zero) | Out-Null
+    'posted'
+  }
+  'movestate' {
+    $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)
+    if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
+    $p = 0
+    $thread = [NeutronInput]::GetWindowThreadProcessId($h, [ref]$p)
+    $info = New-Object NeutronInput+GUITHREADINFO
+    $info.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($info)
+    if (-not [NeutronInput]::GetGUIThreadInfo($thread, [ref]$info)) { throw 'GetGUIThreadInfo failed' }
+    # GUI_INMOVESIZE
+    if ($info.flags -band 2) { 'moving' } else { 'idle' }
+  }
+  'childtext' {
+    $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)
+    if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
+    $c = [NeutronInput]::FindWindowExW($h, [IntPtr]::Zero, $Arg3, $null)
+    if ($c -eq [IntPtr]::Zero) { throw "no $Arg3 child" }
+    $sb = New-Object System.Text.StringBuilder 512
+    [NeutronInput]::GetWindowTextW($c, $sb, 512) | Out-Null
+    $sb.ToString()
+  }
+  'postkey' {
+    $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)
+    if ($h -eq [IntPtr]::Zero) { throw "no $Arg1 window titled $Arg2" }
+    [NeutronInput]::PostMessageW($h, 0x100, [IntPtr][int]$Arg3, [IntPtr]::Zero) | Out-Null
+    [NeutronInput]::PostMessageW($h, 0x101, [IntPtr][int]$Arg3, [IntPtr]::Zero) | Out-Null
+    'posted'
   }
   'close' {
     $h = [NeutronInput]::FindWindowW($Arg1, $Arg2)

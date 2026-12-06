@@ -185,8 +185,22 @@ jobs:
           Windows)
             target/release/examples/progress.exe 30 > "$out" & pid=$!
             sleep 4
-            input() { powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/win-input.ps1 "$@"; }
+            input() { powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/win-input.ps1 "$@" | tr -d '\r'; }
             input shot "$(cygpath -w "$PWD/shots/windows-progress.png")"
+            # While Windows runs its own loop to move the window (as when
+            # its title bar is dragged), the window keeps updating.
+            w=(NeutronProgress "Setting up Hello")
+            input sysmove "${w[@]}"
+            sleep 1
+            [ "$(input movestate "${w[@]}")" = moving ]
+            before=$(input childtext "${w[@]}" Static)
+            sleep 1.5
+            after=$(input childtext "${w[@]}" Static)
+            echo "while moving: $before -> $after"
+            [ -n "$before" ] && [ "$before" != "$after" ]
+            input postkey "${w[@]}" 27
+            sleep 1
+            [ "$(input movestate "${w[@]}")" = idle ]
             # Closing the window cancels the work.
             input close NeutronProgress "Setting up Hello"
             if wait $pid; then exit 1; fi
