@@ -144,5 +144,5 @@ jobs:
         if: always()
         with:
           name: windows-app-menu
-          path: ${{ runner.temp }}/windows-menu.png
+          path: ${{ runner.temp }}/windows-menu*.png
           if-no-files-found: ignore

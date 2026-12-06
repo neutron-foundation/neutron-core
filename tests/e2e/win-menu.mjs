@@ -102,6 +102,19 @@ try {
 	const chosen = await clickAfter(() => keys(VK.ENTER))
 	report(chosen?.id === 'new' && chosen.windowId === windowId, 'choosing New Chat from the open menu sends menu.clicked', JSON.stringify(chosen))
 
+	// A popup menu: the keyboard picks its second item, a checkbox.
+	input('focus', title)
+	const popup = request('menu.popup', { windowId, x: 40, y: 120, menu: [{ id: 'copy', label: 'Copy Link' }, { id: 'spell', label: 'Check Spelling', type: 'checkbox', checked: true }] })
+	await sleep(700)
+	if (screenshot) input('shot', screenshot.replace(/\.png$/, '-popup.png'))
+	keys(VK.DOWN)
+	await sleep(150)
+	keys(VK.DOWN)
+	await sleep(150)
+	keys(VK.ENTER)
+	const picked = await Promise.race([popup, sleep(5000).then(() => null)])
+	report(picked?.result?.id === 'spell' && picked.result.checked === false, 'the keyboard chooses a checkbox in a popup menu', JSON.stringify(picked?.result ?? picked))
+
 	// The Select All role presses Ctrl+A in the page.
 	input('focus', title)
 	await evaluate(`const f = document.getElementById('field'); f.focus(); f.setSelectionRange(0, 0); 1`)
