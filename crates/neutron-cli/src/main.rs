@@ -16,7 +16,7 @@
 //! NEUTRON_UPDATE_URL, or with `--install-cores` (which packaged apps use)
 //! from the particle's own channel file (see bootstrap.rs).
 //!   neutron update [--channel NAME] [--root DIR] [--dry-run] [--scheduled]
-//!   neutron schedule install [--exe PATH] | remove | status
+//!   neutron schedule install [--exe PATH] [--channel NAME] [--root DIR] | remove | status
 
 mod bootstrap;
 mod build;
@@ -157,13 +157,30 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             update::update(&store, &neutron_launcher::particle::data_dir(), &options)
         }
         ["schedule", "install", rest @ ..] => {
-            let exe = match rest {
-                ["--exe", e] => PathBuf::from(e),
-                [] => schedule::this_exe()?,
-                _ => return Err("usage: neutron schedule install [--exe PATH]".into()),
+            let (mut exe, mut channel, mut root) = (None, "stable".to_string(), None);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                let mut value = || it.next().map(|v| v.to_string()).ok_or(format!("{a} needs a value"));
+                match *a {
+                    "--exe" => exe = Some(PathBuf::from(value()?)),
+                    "--channel" => channel = value()?,
+                    "--root" => root = Some(PathBuf::from(value()?)),
+                    _ => return Err("usage: neutron schedule install [--exe PATH] [--channel NAME] [--root DIR]".into()),
+                }
+            }
+            let exe = match exe {
+                Some(e) => e,
+                None => schedule::this_exe()?,
             };
-            schedule::install(&exe)?;
+            // The user's channel, from NEUTRON_UPDATE_URL and NEUTRON_UPDATE_KEYS.
+            let users = schedule::UserChannel::from_env(channel, root)?;
+            schedule::install(&exe, users.as_ref())?;
             println!("neutron update runs every {} hours: {}", schedule::INTERVAL_HOURS, exe.display());
+            match schedule::saved_channel() {
+                Some(Ok(c)) => println!("it updates your channel {} at {} into {}", c.name, c.url, c.root.display()),
+                Some(Err(e)) => eprintln!("neutron: saved channel: {e}"),
+                None => println!("it updates the cores apps installed; set NEUTRON_UPDATE_URL and NEUTRON_UPDATE_KEYS to add your channel"),
+            }
             Ok(0)
         }
         ["schedule", "remove"] => schedule::remove().map(|()| 0),
@@ -207,6 +224,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
-        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run] [--scheduled] | schedule install [--exe PATH] | schedule remove | schedule status".into()),
+        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run] [--scheduled] | schedule install [--exe PATH] [--channel NAME] [--root DIR] | schedule remove | schedule status".into()),
     }
 }

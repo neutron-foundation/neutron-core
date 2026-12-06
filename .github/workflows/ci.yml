@@ -189,6 +189,15 @@ jobs:
             if schtasks //Query //TN "Neutron Update" >/dev/null 2>&1; then exit 1; fi
             ;;
           esac
+          # The user's channel is saved with the schedule, and forgotten by remove.
+          key=5866666666666666666666666666666666666666666666666666666666666666
+          NEUTRON_UPDATE_URL=https://example.invalid/ch NEUTRON_UPDATE_KEYS=$key $n schedule install --channel beta | tee "$RUNNER_TEMP/s.out"
+          grep -q "updates your channel beta at https://example.invalid/ch" "$RUNNER_TEMP/s.out"
+          $n schedule status | grep "your channel: beta at https://example.invalid/ch"
+          $n schedule remove
+          $n schedule install | tee "$RUNNER_TEMP/s.out"
+          grep -q "set NEUTRON_UPDATE_URL" "$RUNNER_TEMP/s.out"
+          $n schedule remove
       - name: Progress window
         run: |
           set -x

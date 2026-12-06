@@ -28,10 +28,14 @@ pub fn this_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| e.to_string())
 }
 
-/// What was last scheduled: `{ "exe": path }`, or `{ "disabled": true }`
-/// after `neutron schedule remove`.
+/// What was last scheduled: `{ "exe": path, "channel": {...} }`, or
+/// `{ "disabled": true }` after `neutron schedule remove`.
 fn marker() -> Option<PathBuf> {
     neutron_manager::user_root().map(|r| r.join(".neutron-update").join("schedule.json"))
+}
+
+fn read_marker() -> Value {
+    marker().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn write_marker(value: Value) -> Result<(), String> {
@@ -40,21 +44,91 @@ fn write_marker(value: Value) -> Result<(), String> {
     fs::write(&path, value.to_string()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn install(exe: &Path) -> Result<(), String> {
+/// The user's own release channel, which the scheduled run updates from
+/// as `neutron update` would with `NEUTRON_UPDATE_URL` and
+/// `NEUTRON_UPDATE_KEYS` set. `schedule install` saves it from the
+/// environment, since a scheduled run has none of the user's.
+pub struct UserChannel {
+    pub url: String,
+    pub keys: Vec<String>,
+    pub name: String,
+    /// The store root to install into: the per-user store unless given,
+    /// since the schedule runs without administrator rights.
+    pub root: PathBuf,
+    /// `NEUTRON_UPDATE_ALLOW_FILE=1` was set.
+    pub allow_file: bool,
+}
+
+impl UserChannel {
+    /// From `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS`; None when the
+    /// URL is not set. Checked as `neutron update` checks them.
+    pub fn from_env(name: String, root: Option<PathBuf>) -> Result<Option<UserChannel>, String> {
+        let Some(url) = std::env::var("NEUTRON_UPDATE_URL").ok().filter(|u| !u.is_empty()) else { return Ok(None) };
+        let keys: Vec<String> = std::env::var("NEUTRON_UPDATE_KEYS").unwrap_or_default().split(',').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect();
+        crate::update::Source::new(url.clone(), keys.iter().map(String::as_str), "NEUTRON_UPDATE_KEYS")?;
+        if !neutron_manager::valid_engine(&name) {
+            return Err(format!("bad channel name {name:?}"));
+        }
+        let root = match root {
+            Some(r) => r,
+            None => neutron_manager::user_root().ok_or("no per-user core store")?,
+        };
+        let allow_file = std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1");
+        Ok(Some(UserChannel { url, keys, name, root, allow_file }))
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "url": self.url, "keys": self.keys, "name": self.name, "root": self.root, "allowFile": self.allow_file })
+    }
+
+    fn of_json(v: &Value) -> Result<UserChannel, String> {
+        let text = |k: &str| v[k].as_str().map(str::to_owned).ok_or(format!("schedule.json: channel has no {k}"));
+        Ok(UserChannel {
+            url: text("url")?,
+            keys: v["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_owned)).collect(),
+            name: text("name")?,
+            root: PathBuf::from(text("root")?),
+            allow_file: v["allowFile"] == true,
+        })
+    }
+}
+
+/// The user's channel saved by `schedule install`, if any.
+pub fn saved_channel() -> Option<Result<UserChannel, String>> {
+    let marker = read_marker();
+    let channel = marker.get("channel").filter(|c| !c.is_null())?;
+    Some(UserChannel::of_json(channel))
+}
+
+/// Schedules `exe`. With a channel, the scheduled run also updates from it;
+/// without one, a channel saved before is kept, so an app rescheduling with
+/// its own executable keeps the user's channel.
+pub fn install(exe: &Path, channel: Option<&UserChannel>) -> Result<(), String> {
     if exe.to_str().is_none_or(|s| s.contains(['\n', '\r'])) {
         return Err(format!("{}: cannot schedule this path", exe.display()));
     }
+    let channel = match channel {
+        Some(c) => c.to_json(),
+        None => read_marker().get("channel").cloned().unwrap_or(Value::Null),
+    };
     imp::install(exe)?;
-    write_marker(json!({ "exe": exe }))
+    write_marker(json!({ "exe": exe, "channel": channel }))
 }
 
+/// Removes the schedule and forgets the saved channel.
 pub fn remove() -> Result<(), String> {
     imp::remove()?;
     write_marker(json!({ "disabled": true }))
 }
 
 pub fn status() -> Result<String, String> {
-    imp::status()
+    let mut text = imp::status()?;
+    match saved_channel() {
+        Some(Ok(c)) => text += &format!("\nyour channel: {} at {} into {}\n", c.name, c.url, c.root.display()),
+        Some(Err(e)) => text += &format!("\nyour channel: {e}\n"),
+        None => text += "\nyour channel: none (only apps' channels are updated)\n",
+    }
+    Ok(text)
 }
 
 /// On an app's start: schedules updates if the store holds cores from app
@@ -65,12 +139,14 @@ pub fn ensure(store: &Store) {
     if std::env::var_os("NEUTRON_CORES").is_some() || neutron_update::sources_in_use(&store.list()).is_empty() {
         return;
     }
-    let Some(path) = marker() else { return };
-    let recorded: Value = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if marker().is_none() {
+        return;
+    }
+    let recorded = read_marker();
     if recorded["disabled"] == true || recorded["exe"].as_str().is_some_and(|e| Path::new(e).is_file()) {
         return;
     }
-    match this_exe().and_then(|exe| install(&exe)) {
+    match this_exe().and_then(|exe| install(&exe, None)) {
         Ok(()) => eprintln!("neutron: scheduled core updates every {INTERVAL_HOURS} hours"),
         Err(e) => eprintln!("neutron: scheduling core updates: {e}"),
     }

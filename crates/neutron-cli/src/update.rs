@@ -67,20 +67,35 @@ impl Source {
     }
 }
 
-/// Runs one update pass: the channel in the environment, then every app's
+/// Runs one update pass: the user's channel (from the environment, or
+/// saved by `neutron schedule install` for a scheduled run), then every app's
 /// channel that installed a core (see bootstrap.rs). Returns 0 when
 /// everything succeeded and 1 when any step failed; every failure is
 /// printed and later steps still run.
 pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
     let apps = !sources_in_use(&store.list()).is_empty();
     let env = std::env::var_os("NEUTRON_UPDATE_URL").is_some();
-    if options.scheduled && !env && !apps {
+    // A scheduled run has none of the user's environment, so it uses the
+    // channel `neutron schedule install` saved from it.
+    let saved = if options.scheduled && !env { crate::schedule::saved_channel() } else { None };
+    if options.scheduled && !env && saved.is_none() && !apps {
         println!("nothing to update");
         return Ok(0);
     }
     let mut failed = false;
-    if env || !apps {
-        match update_from_env(store, data_dir, options) {
+    if env || saved.is_some() || !apps {
+        let users = match saved {
+            None => Source::from_env().map(|s| (s, options.channel.clone(), options.root.clone())),
+            Some(saved) => saved.and_then(|c| {
+                allow_file_urls(c.allow_file);
+                Source::new(c.url, c.keys.iter().map(String::as_str), "schedule.json keys").map(|s| (s, c.name, c.root))
+            }),
+        };
+        let users = users.and_then(|(source, channel, root)| {
+            let options = Options { channel, root, dry_run: options.dry_run, scheduled: options.scheduled };
+            update_users_channel(store, data_dir, &source, &options)
+        });
+        match users {
             Ok(code) => failed |= code != 0,
             // With no app channels to run, a bad setting is the result.
             Err(e) if !apps => return Err(e),
@@ -102,8 +117,7 @@ fn users_cores(store: &Store) -> Vec<InstalledCore> {
     store.list().into_iter().filter(|c| core_source(c).is_none()).collect()
 }
 
-fn update_from_env(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
-    let source = Source::from_env()?;
+fn update_users_channel(store: &Store, data_dir: &Path, source: &Source, options: &Options) -> Result<i32, String> {
     if !neutron_manager::valid_engine(&options.channel) {
         return Err(format!("bad channel name {:?}", options.channel));
     }

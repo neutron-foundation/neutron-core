@@ -164,6 +164,52 @@ fn needs_a_server_and_keys() {
     assert!(text(&out).contains("NEUTRON_UPDATE_URL is not set"), "{}", text(&out));
 }
 
+/// A scheduled run has no NEUTRON_UPDATE_URL; it updates from the user's
+/// channel that `neutron schedule install` saved in schedule.json.
+#[test]
+fn scheduled_run_uses_the_saved_channel() {
+    let env = Env::new();
+    // Updates patch the majors already installed.
+    let src = env.dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("core.json"), json!({ "engine": "chromium", "version": "156.0.1.1", "host": "host" }).to_string()).unwrap();
+    fs::write(src.join("host"), "x").unwrap();
+    assert!(env.neutron(&["cores", "install", src.to_str().unwrap()], "").status.success());
+    env.publish(1, vec![env.core_release("156.0.2.1", false)]);
+    let scheduled = || {
+        Command::new(env!("CARGO_BIN_EXE_neutron"))
+            .args(["update", "--scheduled"])
+            .env("NEUTRON_CORES", env.dir.join("cores"))
+            .env("NEUTRON_DATA", env.dir.join("data"))
+            .env_remove("NEUTRON_UPDATE_URL")
+            .env_remove("NEUTRON_UPDATE_KEYS")
+            .env_remove("NEUTRON_UPDATE_ALLOW_FILE")
+            .output()
+            .unwrap()
+    };
+    let out = scheduled();
+    assert!(out.status.success() && text(&out).contains("nothing to update"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+
+    let marker = env.dir.join("cores/.neutron-update/schedule.json");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let channel = json!({ "url": file_url(&env.dir.join("server")), "keys": [env.key.public().to_hex()], "name": "stable", "root": env.dir.join("cores"), "allowFile": true });
+    fs::write(&marker, json!({ "exe": "/x", "channel": channel }).to_string()).unwrap();
+    let out = scheduled();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1", "chromium-156.0.2.1"]);
+
+    // The saved keys are what is trusted, not any key.
+    let mut wrong = channel.clone();
+    wrong["keys"] = json!([SecretKey::generate().public().to_hex()]);
+    fs::write(&marker, json!({ "exe": "/x", "channel": wrong }).to_string()).unwrap();
+    env.publish(2, vec![env.core_release("156.0.3.1", false)]);
+    let out = scheduled();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("not signed by a trusted key"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.1.1", "chromium-156.0.2.1"]);
+}
+
 /// `neutron run` on a machine without the particle's core: the core comes
 /// from the channel in the particle's `.neutron-channel.json`, as in a
 /// package `neutron build` made.
