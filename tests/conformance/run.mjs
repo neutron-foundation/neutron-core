@@ -277,7 +277,25 @@ try {
 	if (host.caps().includes('menu')) {
 		const bad = await request('menu.popup', { windowId, menu: [{ label: 'no id' }] })
 		report(bad.error?.code === 'bad_params', 'menu.popup refuses an item without an id', JSON.stringify(bad.error))
-		const menu = [{ id: 'a', label: 'A' }, { type: 'separator' }, { id: 'b', label: 'B', type: 'checkbox' }, { label: 'Sub', submenu: [{ id: 'c', label: 'C' }] }]
+		const menu = [{ id: 'a', label: 'A' }, { type: 'separator' }, { id: 'b', label: 'B', type: 'checkbox' }, { label: 'Sub', submenu: [{ id: 'c', label: 'C' }] }, { id: 'd', label: 'D', enabled: false }]
+		if (host.caps().includes('test-hooks')) {
+			// test.choosePopup chooses an item of the open popup as a click would.
+			const choose = async (path) => {
+				const open = request('menu.popup', { windowId, menu, x: 30, y: 30 })
+				await sleep(300)
+				const hook = await request('test.choosePopup', { path })
+				const answer = await Promise.race([open, sleep(5000).then(() => ({ timeout: true }))])
+				return hook.error ? { error: hook.error.code } : (answer.result ?? answer)
+			}
+			const a = await choose([0])
+			report(a.id === 'a' && a.checked === undefined, 'choosing a popup item answers with its id', JSON.stringify(a))
+			const b = await choose([2])
+			report(b.id === 'b' && b.checked === true, 'choosing a popup checkbox answers with its new state', JSON.stringify(b))
+			const c = await choose([3, 0])
+			report(c.id === 'c', 'an item in a popup submenu can be chosen', JSON.stringify(c))
+			const d = await choose([4])
+			report(d.id === undefined && !d.timeout, 'a disabled popup item answers as dismissed', JSON.stringify(d))
+		}
 		const first = request('menu.popup', { windowId, menu, x: 10, y: 10 })
 		await sleep(500)
 		openMenu = request('menu.popup', { windowId, menu, x: 20, y: 20 })
