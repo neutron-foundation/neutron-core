@@ -725,7 +725,7 @@ final class AppMenu: NSObject, NSMenuItemValidation {
       let enabled = boolValue(item["enabled"], true)
       if let role = item["role"] {
         guard let name = role as? String else { throw MenuError(message: "role must be a string") }
-        out.append(try roleItem(name, item))
+        out.append(hide(try roleItem(name, item), item))
         continue
       }
       guard let label = item["label"] as? String else { throw MenuError(message: "menu item without a label") }
@@ -752,9 +752,16 @@ final class AppMenu: NSObject, NSMenuItemValidation {
       entry.representedObject = MenuCommand(id: id, checkbox: type == "checkbox", enabled: enabled)
       if type == "checkbox" { entry.state = boolValue(item["checked"], false) ? .on : .off }
       try applyAccelerator(item["accelerator"], to: entry)
-      out.append(entry)
+      out.append(hide(entry, item))
     }
     return out
+  }
+
+  // A hidden item is not shown, but its key equivalent still works.
+  func hide(_ entry: NSMenuItem, _ item: [String: Any]) -> NSMenuItem {
+    entry.isHidden = !boolValue(item["visible"], true)
+    entry.allowsKeyEquivalentWhenHidden = true
+    return entry
   }
 
   @objc func chosen(_ sender: NSMenuItem) {
@@ -780,7 +787,7 @@ final class AppMenu: NSObject, NSMenuItemValidation {
 
   func describe(_ menu: NSMenu) -> [[String: Any]] {
     menu.update()
-    return menu.items.map { item -> [String: Any] in
+    return menu.items.filter { !$0.isHidden }.map { item -> [String: Any] in
       if item.isSeparatorItem { return ["separator": true] }
       var d: [String: Any] = ["label": item.title, "enabled": item.isEnabled, "checked": item.state == .on]
       let key = item.keyEquivalent

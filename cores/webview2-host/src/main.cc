@@ -496,6 +496,7 @@ struct AppItem {
   enum Kind { kSeparator, kNormal, kCheckbox, kSubmenu, kRole } kind = kNormal;
   std::string label, id, role;
   bool enabled = true, checked = false;
+  bool visible = true;  // false: not shown, but its accelerator still works
   bool has_accel = false;
   bool bind = true;  // whether the accelerator is a window key, not only shown
   Accel accel;
@@ -666,6 +667,7 @@ bool ParseAppItems(const json& list, int depth, int& count, std::vector<AppItem>
       continue;
     }
     item.enabled = BoolAt(d, "enabled", true);
+    item.visible = BoolAt(d, "visible", true);
     bool has_label = d.contains("label") && d["label"].is_string();
     if (has_label)
       item.label = StringAt(d, "label");
@@ -781,6 +783,8 @@ std::wstring MenuLabel(const std::string& label) {
 HMENU BuildMenu(const std::vector<AppItem>& items, bool bar) {
   HMENU menu = bar ? CreateMenu() : CreatePopupMenu();
   for (const AppItem& item : items) {
+    if (!item.visible)
+      continue;
     UINT grayed = item.enabled ? 0 : MF_GRAYED;
     if (item.kind == AppItem::kSeparator) {
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -844,6 +848,8 @@ bool SetApplicationMenu(const json& list, std::string& error) {
 json DescribeAppMenu(const std::vector<AppItem>& items) {
   json list = json::array();
   for (const AppItem& item : items) {
+    if (!item.visible)
+      continue;
     if (item.kind == AppItem::kSeparator) {
       list.push_back(json{{"separator", true}});
       continue;
