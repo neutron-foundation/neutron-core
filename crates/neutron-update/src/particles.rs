@@ -52,7 +52,8 @@ pub fn register_particle(data: &Path, id: &str, registration: &ParticleRegistrat
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid particle ID {id:?}")));
     }
     let path = particle_dir(data, id).join(UPDATE_SOURCE_FILE);
-    let bytes = serde_json::to_vec_pretty(registration).expect("registration serializes");
+    // A path that is not UTF-8 cannot be recorded.
+    let bytes = serde_json::to_vec_pretty(registration).map_err(io::Error::other)?;
     if fs::read(&path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
@@ -114,9 +115,21 @@ pub fn lease_particle(dir: &Path) -> io::Result<ParticleLease> {
     file.lock_shared()?;
     // Removal renames the version away under the exclusive lock, so if the
     // path still holds it now, it stays until the lease goes.
-    if !dir.join("particle.json").is_file() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} was removed", dir.display())));
+    let gone = || io::Error::new(io::ErrorKind::NotFound, format!("{} was removed", dir.display()));
+    let now = fs::metadata(dir.join("particle.json")).map_err(|_| gone())?;
+    // The locked file must be the one there now, not one a removal took
+    // away before a new version took its place. (Windows cannot rename a
+    // directory with a file open in it, so there the check above is enough.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata()?;
+        if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+            return Err(gone());
+        }
     }
+    #[cfg(not(unix))]
+    let _ = now;
     Ok(ParticleLease(file))
 }
 
@@ -142,7 +155,10 @@ pub fn remove_particle_version(dir: &Path) -> io::Result<()> {
             // makes the rename fail instead.
             #[cfg(windows)]
             drop(file);
-            fs::rename(dir, &trash)?;
+            fs::rename(dir, &trash).map_err(|e| match e.kind() {
+                io::ErrorKind::PermissionDenied if cfg!(windows) => io::Error::new(io::ErrorKind::ResourceBusy, format!("{} is in use: {e}", dir.display())),
+                _ => e,
+            })?;
         }
         // Nothing can lease a version without a particle.json.
         Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(dir, &trash)?,

@@ -432,7 +432,8 @@ fn app_channels_touch_only_their_own_cores() {
 fn packaged_particle_updates_from_its_channel() {
     let env = Env::new();
     let id = "dev.neutron.test.self-update";
-    let particle_json = |version: &str| json!({ "id": id, "name": "Self Update", "version": version, "engine": { "chromium": "^156" } }).to_string();
+    let particle_json_for = |version: &str, major: &str| json!({ "id": id, "name": "Self Update", "version": version, "engine": { "chromium": major } }).to_string();
+    let particle_json = |version: &str| particle_json_for(version, "^156");
     let package = env.dir.join("package");
     fs::create_dir_all(package.join("app")).unwrap();
     fs::write(package.join("particle.json"), particle_json("1.0.0")).unwrap();
@@ -441,9 +442,8 @@ fn packaged_particle_updates_from_its_channel() {
 
     // Publishes particle `version` (an archive whose particle.json says
     // `says`) and core 156.0.1.1.
-    let publish = |serial: u64, version: &str, says: &str| {
+    let publish = |serial: u64, version: &str, pj: String| {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-        let pj = particle_json(says);
         for (name, data) in [("particle.json", pj.as_bytes()), ("app/index.html", version.as_bytes()), (".neutron-channel.json", b"{}".as_slice())] {
             let mut h = tar::Header::new_gnu();
             h.set_size(data.len() as u64);
@@ -481,18 +481,18 @@ fn packaged_particle_updates_from_its_channel() {
     };
 
     // The first start installs the core and registers the particle.
-    publish(1, "1.0.0", "1.0.0");
+    publish(1, "1.0.0", particle_json("1.0.0"));
     let out = start();
     assert!(!text(&out).contains("an update of"), "{}", text(&out));
     assert!(env.dir.join("data/particles").join(id).join("update-source.json").is_file(), "{}", text(&out));
 
     // An archive that claims another version installs nothing.
-    publish(2, "1.1.0", "1.2.0");
+    publish(2, "1.1.0", particle_json("1.2.0"));
     let out = neutron(&["update"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(listed().is_empty(), "{:?}", listed());
 
-    publish(3, "1.1.0", "1.1.0");
+    publish(3, "1.1.0", particle_json("1.1.0"));
     let out = neutron(&["update"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains(&format!("install particle {id} 1.1.0")), "{}", text(&out));
@@ -504,17 +504,27 @@ fn packaged_particle_updates_from_its_channel() {
     assert!(text(&out).contains("running Self Update 1.1.0, an update of the packaged 1.0.0"), "{}", text(&out));
 
     // An older release is not installed; a newer one replaces 1.1.0.
-    publish(4, "0.9.0", "0.9.0");
+    publish(4, "0.9.0", particle_json("0.9.0"));
     let out = neutron(&["update"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(listed(), ["1.1.0"]);
-    publish(5, "1.2.0", "1.2.0");
+    publish(5, "1.2.0", particle_json("1.2.0"));
     let out = neutron(&["update"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(listed(), ["1.2.0"]);
 
+    // An update that cannot start (no installed core, and the channel has
+    // none for it) gives way to the package.
+    publish(6, "1.3.0", particle_json_for("1.3.0", "^999"));
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(listed(), ["1.3.0"]);
+    let out = start();
+    assert!(text(&out).contains("not running Self Update 1.3.0") && text(&out).contains("running the packaged 1.0.0"), "{}", text(&out));
+    assert!(!text(&out).contains("could not start"), "{}", text(&out));
+
     // A package as new as the update runs itself, and the update goes.
-    fs::write(package.join("particle.json"), particle_json("1.2.0")).unwrap();
+    fs::write(package.join("particle.json"), particle_json("1.3.0")).unwrap();
     let out = start();
     assert!(!text(&out).contains("an update of"), "{}", text(&out));
     let out = neutron(&["update"]);
@@ -526,7 +536,7 @@ fn packaged_particle_updates_from_its_channel() {
     fs::write(package.join("particle.json"), particle_json("1.0.0")).unwrap();
     start();
     let out = neutron(&["update"]);
-    assert_eq!(listed(), ["1.2.0"], "{}", text(&out));
+    assert_eq!(listed(), ["1.3.0"], "{}", text(&out));
     fs::remove_dir_all(&package).unwrap();
     let out = neutron(&["update"]);
     assert!(text(&out).contains(&format!("removed the updates of {id}")), "{}", text(&out));

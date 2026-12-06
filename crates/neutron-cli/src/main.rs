@@ -87,15 +87,32 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     other => return Err(format!("unknown option {other}")),
                 }
             }
-            // A packaged app runs the newest update its channel installed.
-            let (particle, _particle_lease) = if install_cores { selfupdate::choose(particle) } else { (particle, None) };
-            bootstrap::install_missing(&particle, &store, install_cores)?;
+            let cores = |p: &Particle| -> Result<_, String> {
+                bootstrap::install_missing(p, &store, install_cores)?;
+                Ok((resolve_core(p, &store)?, resolve_runtime(p, &store)?))
+            };
+            // A packaged app runs the newest update its channel installed,
+            // or the package itself when that update cannot start (such as
+            // offline, when it needs a core that is not installed).
+            let (particle, _particle_lease, (core, runtime)) = match install_cores.then(|| selfupdate::choose(&particle)).flatten() {
+                Some((update, lease)) => match cores(&update) {
+                    Ok(c) => (update, Some(lease), c),
+                    Err(e) => {
+                        eprintln!("neutron: not running {} {}: {e}; running the packaged {}", update.name, update.version, particle.version);
+                        drop(lease);
+                        let c = cores(&particle)?;
+                        (particle, None, c)
+                    }
+                },
+                None => {
+                    let c = cores(&particle)?;
+                    (particle, None, c)
+                }
+            };
             if install_cores {
-                // A packaged app keeps the cores apps installed patched.
+                // A packaged app keeps the cores and particles apps installed patched.
                 schedule::ensure(&store);
             }
-            let core = resolve_core(&particle, &store)?;
-            let runtime = resolve_runtime(&particle, &store)?;
             if std::env::var_os("NEUTRON_NO_SANDBOX").is_some() {
                 options.host_args.push("--no-sandbox".into());
             }

@@ -270,7 +270,7 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
         };
         let keys: Result<Vec<PublicKey>, _> = source.keys.iter().map(|k| PublicKey::from_hex(k)).collect();
         let (Ok(keys), true) = (keys, neutron_manager::valid_engine(&source.channel)) else {
-            eprintln!("neutron: skipping {label}: bad keys or channel name in {}", neutron_update::SOURCES_FILE);
+            eprintln!("neutron: skipping {label}: bad keys or channel name in {} or a particle's {}", neutron_update::SOURCES_FILE, neutron_update::UPDATE_SOURCE_FILE);
             failed = true;
             continue;
         };

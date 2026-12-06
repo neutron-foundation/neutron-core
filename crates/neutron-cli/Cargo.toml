@@ -16,6 +16,9 @@ neutron-manager.workspace = true
 neutron-launcher.workspace = true
 neutron-update = { path = "../neutron-update" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 neutron-update = { path = "../neutron-update" }
 flate2 = "1"

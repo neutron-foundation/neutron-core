@@ -258,7 +258,9 @@ pub fn status() -> Result<String, String> {
 /// damaged, which might hide a `schedule remove`.
 pub fn ensure(store: &Store) {
     let apps = !neutron_update::sources_in_use(&store.list()).is_empty() || !neutron_update::registered_particles(&neutron_launcher::particle::data_dir()).is_empty();
-    if check_default_store().is_err() || state_dir().is_none() || !apps {
+    // A store or data directory from the environment is not what the
+    // scheduled run sees.
+    if check_default_store().is_err() || std::env::var_os("NEUTRON_DATA").is_some() || state_dir().is_none() || !apps {
         return;
     }
     let scheduled = locked(|| {
@@ -269,7 +271,7 @@ pub fn ensure(store: &Store) {
         install_locked(&this_exe()?, None).map(|()| true)
     });
     match scheduled {
-        Ok(true) => eprintln!("neutron: scheduled core updates every {INTERVAL_HOURS} hours"),
+        Ok(true) => eprintln!("neutron: scheduled updates every {INTERVAL_HOURS} hours"),
         Ok(false) => {}
         Err(e) => eprintln!("neutron: scheduling core updates: {e}"),
     }
