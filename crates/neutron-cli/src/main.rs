@@ -1,6 +1,6 @@
 //! `neutron`: run particles and manage cores.
 //!
-//!   neutron run <particle dir> [--debug-port N] [-- host switches...]
+//!   neutron run <particle dir> [--install-cores] [--debug-port N] [-- host switches...]
 //!   neutron cores list
 //!   neutron cores install <prepared core dir> [--root DIR]
 //!   neutron cores remove <engine>-<version>
@@ -12,8 +12,9 @@
 //! particle packaged beside it, and shows errors as notifications, as such
 //! an app has no terminal.
 //!
-//! `neutron run` first installs missing cores from the particle's release
-//! channel (see bootstrap.rs).
+//! `neutron run` first installs missing cores from the release channel in
+//! NEUTRON_UPDATE_URL, or with `--install-cores` (which packaged apps use)
+//! from the particle's own channel file (see bootstrap.rs).
 //!   neutron update [--channel NAME] [--root DIR] [--dry-run]
 
 mod bootstrap;
@@ -32,16 +33,24 @@ fn main() -> ExitCode {
     let mut bundled = None;
     if args.is_empty() {
         if let Some(dir) = bundled_particle() {
-            args = vec!["run".into(), dir.to_string_lossy().into_owned()];
-            bundled = Particle::load(&dir).ok();
+            args = vec!["run".into(), dir.to_string_lossy().into_owned(), "--install-cores".into()];
+            // Errors go to a notification, named after the particle, or the
+            // executable when its particle.json does not load.
+            bundled = Some(match Particle::load(&dir) {
+                Ok(p) => (p.name, p.id),
+                Err(_) => {
+                    let exe = std::env::current_exe().ok().and_then(|e| e.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or("neutron".into());
+                    (exe.clone(), exe)
+                }
+            });
         }
     }
     match dispatch(&args) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("neutron: {e}");
-            if let Some(p) = bundled {
-                neutron_launcher::notify_user(&p, &format!("{} could not start", p.name), &e);
+            if let Some((name, id)) = bundled {
+                neutron_launcher::notify_user(&name, &id, &format!("{name} could not start"), &e);
             }
             ExitCode::from(1)
         }
@@ -64,18 +73,20 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match words.as_slice() {
         ["run", dir, rest @ ..] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
-            bootstrap::install_missing(&particle, &store)?;
-            let core = resolve_core(&particle, &store)?;
-            let runtime = resolve_runtime(&particle, &store)?;
             let mut options = Options::default();
+            let mut install_cores = false;
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match *a {
+                    "--install-cores" => install_cores = true,
                     "--debug-port" => options.debug_port = Some(it.next().ok_or("--debug-port needs a value")?.parse().map_err(|_| "bad port")?),
                     "--" => options.host_args.extend(it.by_ref().map(|s| s.to_string())),
                     other => return Err(format!("unknown option {other}")),
                 }
             }
+            bootstrap::install_missing(&particle, &store, install_cores)?;
+            let core = resolve_core(&particle, &store)?;
+            let runtime = resolve_runtime(&particle, &store)?;
             if std::env::var_os("NEUTRON_NO_SANDBOX").is_some() {
                 options.host_args.push("--no-sandbox".into());
             }

@@ -9,7 +9,8 @@
 //!   `/usr/lib/neutron/particles/<id>` with a desktop entry, and depends on
 //!   the `neutron` package, which provides the launcher.
 //! - `appimage` (Linux, `appimagetool`): one file holding a copy of the
-//!   launcher as `AppRun`, which runs the particle beside it.
+//!   launcher as `AppRun`, which runs the particle beside it. Set
+//!   `NEUTRON_APPIMAGE_RUNTIME` to a vetted AppImage runtime file.
 //! - `dmg` (macOS): `<name>.app` with the particle in
 //!   `Contents/Resources/particle` and a copy of the launcher as its
 //!   executable; on a Mac, also signed with `--sign` and wrapped in a `.dmg`.
@@ -113,14 +114,25 @@ pub struct Options {
 
 pub fn build(particle_dir: &Path, options: &Options) -> Result<PathBuf, String> {
     let particle = Particle::load(particle_dir)?;
+    // The version goes into file names, so it may not hold a path.
+    deb_version(&particle.version)?;
     if options.update_url.is_some() == options.update_keys.is_empty() {
         return Err("--update-url and --update-key go together".into());
     }
     match &options.update_url {
         Some(url) => {
+            // Users' machines fetch only https; file:// is for local tests.
+            let local = url.starts_with("file://") && std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1");
+            if !url.starts_with("https://") && !local {
+                return Err(format!("--update-url {url}: the release channel must be https://"));
+            }
             crate::update::Source::new(url.clone(), options.update_keys.iter().map(String::as_str), "--update-key")?;
+            eprintln!("neutron: the app installs missing cores from {url}");
         }
         None => eprintln!("neutron: no release channel (--update-url); the app cannot install the cores it needs"),
+    }
+    if options.format == Format::Msix && options.sign.is_none() {
+        return Err("--format msix needs --sign <certificate subject>: Windows installs only signed MSIX packages".into());
     }
     fs::create_dir_all(&options.out).map_err(|e| e.to_string())?;
     if options.format.target() != Target::host() && options.launcher.is_none() && options.format != Format::Deb {
@@ -350,31 +362,51 @@ fn build_msix(package: &Package, launcher: &Path) -> Result<PathBuf, String> {
         for logo in ["StoreLogo", "Square150x150Logo", "Square44x44Logo"] {
             fs::write(assets.join(format!("{logo}.png")), DEFAULT_ICON).map_err(|e| e.to_string())?;
         }
-        let publisher = match &package.options.sign {
-            Some(s) if s.contains('=') => s.clone(),
-            Some(s) => format!("CN={s}"),
-            None => format!("CN={}", particle.id),
+        let publisher = match package.options.sign.as_deref().unwrap_or_default() {
+            s if s.starts_with("CN=") => s.to_owned(),
+            // A distinguished name quotes values with special characters.
+            s if s.contains([',', '+', '=', '"', '<', '>', '#', ';']) => format!("CN=\"{}\"", s.replace('"', "\"\"")),
+            s => format!("CN={s}"),
         };
         fs::write(stage.join("AppxManifest.xml"), appx_manifest(particle, &name, &publisher, arch)?).map_err(|e| e.to_string())?;
         let msix = out.join(format!("{name}-{}.msix", particle.version));
         run(Command::new(sdk_tool("makeappx")).args(["pack", "/o", "/d"]).arg(&stage).arg("/p").arg(&msix))
             .map_err(|e| format!("{e} (MSIX packages need the Windows SDK's makeappx)"))?;
-        if package.options.sign.is_some() {
-            run(Command::new(sdk_tool("signtool")).args(["sign", "/fd", "SHA256", "/n", common_name(&publisher)]).arg(&msix))?;
+        // The timestamp keeps the package installable after the
+        // certificate expires.
+        let timestamp = std::env::var("NEUTRON_TIMESTAMP_URL").unwrap_or("http://timestamp.digicert.com".into());
+        let mut sign = Command::new(sdk_tool("signtool"));
+        sign.args(["sign", "/fd", "SHA256", "/n", &common_name(&publisher)]);
+        if !timestamp.is_empty() {
+            sign.args(["/tr", &timestamp, "/td", "SHA256"]);
         }
+        run(sign.arg(&msix))?;
         Ok(msix)
     })();
     fs::remove_dir_all(&stage).ok();
     made
 }
 
-/// The CN of a certificate subject such as `CN=Example Corp, O=Example`.
-fn common_name(subject: &str) -> &str {
-    subject
-        .split(',')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix("CN="))
-        .unwrap_or(subject)
+/// The CN of a certificate subject such as `CN=Example Corp, O=Example` or
+/// `CN="Example, Inc."`.
+fn common_name(subject: &str) -> String {
+    let Some(rest) = subject.split_once("CN=").map(|(_, r)| r) else { return subject.to_owned() };
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push(c);
+        }
+        return out;
+    }
+    rest.split(',').next().unwrap_or(rest).trim().to_owned()
 }
 
 /// MSIX versions are four numbers up to 65535.
@@ -397,8 +429,18 @@ fn xml(s: &str) -> String {
 /// are off, so cores the app installs go to the shared per-user core store
 /// rather than a copy private to this package.
 fn appx_manifest(particle: &Particle, name: &str, publisher: &str, arch: &str) -> Result<String, String> {
-    let mut identity: String = particle.id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
-    identity.truncate(50);
+    // Identity names are 3 to 50 letters, digits, dots, and dashes; refuse
+    // rather than change an ID, so two particles never share one.
+    let identity = &particle.id;
+    let lower = identity.to_ascii_lowercase();
+    let ok = (3..=50).contains(&identity.len())
+        && identity.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !identity.ends_with('.')
+        && !lower.starts_with("xn--")
+        && !lower.contains(".xn--");
+    if !ok {
+        return Err(format!("particle ID {identity:?} cannot be an MSIX identity name (3 to 50 letters, digits, dots, and dashes, not ending in a dot, without xn--)"));
+    }
     Ok(format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -432,11 +474,11 @@ fn appx_manifest(particle: &Particle, name: &str, publisher: &str, arch: &str) -
   </Capabilities>
 </Package>
 "#,
-        identity = xml(&identity),
+        identity = xml(identity),
         publisher = xml(publisher),
         version = msix_version(&particle.version)?,
         display = xml(&particle.name),
-        publisher_name = xml(common_name(publisher)),
+        publisher_name = xml(&common_name(publisher)),
         exe = xml(&format!("{name}.exe")),
     ))
 }
@@ -490,7 +532,7 @@ fn build_deb(package: &Package) -> Result<PathBuf, String> {
     fs::write(
         apps.join(format!("{}.desktop", particle.id)),
         format!(
-            "[Desktop Entry]\nType=Application\nName={name}\nExec=neutron run {dir}\nStartupWMClass={id}\nTerminal=false\n",
+            "[Desktop Entry]\nType=Application\nName={name}\nExec=neutron run {dir} --install-cores\nStartupWMClass={id}\nTerminal=false\n",
             name = desktop_escape(&particle.name),
             dir = install_dir,
             id = particle.id,
@@ -557,7 +599,14 @@ fn build_appimage(package: &Package, launcher: &Path) -> Result<PathBuf, String>
         .map_err(|e| e.to_string())?;
         let file_name: String = windows_name(particle).chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
         let image = out.join(format!("{file_name}-{}-{arch}.AppImage", particle.version));
-        run(Command::new("appimagetool").arg("--no-appstream").arg(&appdir).arg(&image).env("ARCH", arch))
+        // The runtime is the first code that runs on users' machines; pin it
+        // with NEUTRON_APPIMAGE_RUNTIME, or appimagetool downloads its latest.
+        let mut tool = Command::new("appimagetool");
+        tool.arg("--no-appstream");
+        if let Some(runtime) = std::env::var_os("NEUTRON_APPIMAGE_RUNTIME") {
+            tool.arg("--runtime-file").arg(runtime);
+        }
+        run(tool.arg(&appdir).arg(&image).env("ARCH", arch))
             .map_err(|e| format!("{e} (AppImages need appimagetool: https://github.com/AppImage/appimagetool)"))?;
         Ok(image)
     })();

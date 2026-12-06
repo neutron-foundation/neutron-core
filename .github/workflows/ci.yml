@@ -88,10 +88,16 @@ jobs:
           Linux)
             target/release/neutron build examples/hello --out dist $channel
             dpkg-deb -c dist/dev.neutron.examples.hello_0.1.0_amd64.deb | grep -q particles/dev.neutron.examples.hello/.neutron-channel.json
-            curl -sSfL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-            chmod +x "$RUNNER_TEMP/appimagetool"
-            mkdir -p "$RUNNER_TEMP/bin" && mv "$RUNNER_TEMP/appimagetool" "$RUNNER_TEMP/bin/"
-            export PATH="$RUNNER_TEMP/bin:$PATH" APPIMAGE_EXTRACT_AND_RUN=1
+            # Pinned and hash-checked: the runtime ends up in the package.
+            mkdir -p "$RUNNER_TEMP/bin"
+            curl -sSfL -o "$RUNNER_TEMP/bin/appimagetool" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+            curl -sSfL -o "$RUNNER_TEMP/runtime" https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+            sha256sum -c - <<SUMS
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/bin/appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $RUNNER_TEMP/runtime
+          SUMS
+            chmod +x "$RUNNER_TEMP/bin/appimagetool"
+            export PATH="$RUNNER_TEMP/bin:$PATH" APPIMAGE_EXTRACT_AND_RUN=1 NEUTRON_APPIMAGE_RUNTIME="$RUNNER_TEMP/runtime"
             target/release/neutron build examples/hello --format appimage --out dist $channel
             (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/dist/Hello-0.1.0-x86_64.AppImage" --appimage-extract >/dev/null)
             test -x "$RUNNER_TEMP/squashfs-root/AppRun"

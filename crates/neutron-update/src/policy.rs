@@ -100,15 +100,29 @@ fn select<'a>(manifest: &'a Manifest, engine: &str, major_version: u64, platform
 
 /// The release to install when no installed core satisfies `requirement`,
 /// as when a particle first starts on a machine: the newest release in the
-/// requirement's range that is not insecure, has an archive for `platform`,
-/// and whose rollout includes this machine.
-pub fn select_for_requirement<'a>(manifest: &'a Manifest, requirement: &EngineRequirement, platform: &str, machine: &MachineId) -> Option<&'a CoreRelease> {
-    manifest
-        .cores
-        .iter()
-        .filter(|r| r.engine == requirement.engine && requirement.range.matches(&r.engine_version().semver()))
-        .filter(|r| !r.insecure && r.archives.contains_key(platform) && in_rollout(machine, r))
+/// requirement's range that is not insecure, not listed in `revoked` (core
+/// directory names, such as every store root's `revoked.json`), and has an
+/// archive for `platform`. Releases whose rollout includes this machine come
+/// first; when none does, the newest with a rollout above 0, so a machine
+/// outside a partial rollout can still start the particle.
+pub fn select_for_requirement<'a>(
+    manifest: &'a Manifest,
+    requirement: &EngineRequirement,
+    revoked: &[String],
+    platform: &str,
+    machine: &MachineId,
+) -> Option<&'a CoreRelease> {
+    let candidates = || {
+        manifest
+            .cores
+            .iter()
+            .filter(|r| r.engine == requirement.engine && requirement.range.matches(&r.engine_version().semver()))
+            .filter(|r| !r.insecure && r.rollout > 0 && r.archives.contains_key(platform) && !revoked.contains(&r.label()))
+    };
+    candidates()
+        .filter(|r| in_rollout(machine, r))
         .max_by_key(|r| r.engine_version())
+        .or_else(|| candidates().max_by_key(|r| r.engine_version()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,7 +279,7 @@ pub fn record_revocations(root: &Path, manifest: &Manifest) -> io::Result<()> {
 /// plan again later.
 pub fn apply_action(store: &Store, root: &Path, action: &Action, channel: &str, platform: &str, work_dir: &Path) -> Result<()> {
     match action {
-        Action::Install(release) => install_core(store, root, release, channel, platform, work_dir).map(|_| ()),
+        Action::Install(release) => install_core(store, root, release, Some(channel), platform, work_dir).map(|_| ()),
         Action::RollBack { remove, to } => {
             // The exact directory name, so a leftover staging directory such
             // as `.chromium-156.0.1.1.installing` never counts.
