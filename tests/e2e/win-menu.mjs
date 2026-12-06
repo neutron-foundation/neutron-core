@@ -103,6 +103,7 @@ try {
 } catch (e) {
 	report(false, 'the run crashed', e.stack)
 } finally {
+	if (failed) console.log(host.stderr().split('\n').filter((l) => l.startsWith('neutron')).join('\n'))
 	await request('app.quit', {}, 5000).catch(() => {})
 	await sleep(500)
 	rmSync(work, { recursive: true, force: true, maxRetries: 5 })
