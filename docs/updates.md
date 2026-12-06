@@ -168,9 +168,21 @@ State (`machine-id`, `<channel>.state.json`, and the download work directory) li
 
 `neutron run` records each particle's engine and runtime cores with `record_use`, which is what garbage collection reads.
 
+## First start: installing missing cores
+
+Before `neutron run` starts a particle (including an app `neutron build` made, which runs it this way), it checks that an installed core satisfies the particle's `engine` and its `backend.runtime`. For each that none satisfies, it installs one from a release channel:
+
+1. The channel is `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS` (channel `stable`) when set. Otherwise it is the particle's `.neutron-channel.json`, which `neutron build --update-url URL --update-key HEX` writes into every package: `{ "url": "...", "keys": ["<hex>"], "channel": "stable" }`. Without either, nothing is installed and the launcher reports the missing core.
+2. Under a lock in the per-user store root (the last store root), so two particles starting at once download a core once, it checks again, then fetches and verifies the manifest as `neutron update` does and records its revocations.
+3. It installs the newest release in the requirement's range that is not insecure, has an archive for this platform, and whose rollout includes this machine, trying the particle's engines in order of preference. A desktop notification says what is being downloaded.
+
+Cores go to the per-user store, so installing needs no administrator rights, and every later particle on the machine shares them. Any failure stops the start; an app started from a package shows it as a notification, since it has no terminal.
+
 ## Known gaps
 
 - Any single trusted key signs every channel, core, and particle. There is no signature threshold and no key expiry.
 - Particle installs keep no rollback copy, and refuse nothing older than the installed version.
 - Extraction has no limit on unpacked size or entry count; the archive must be signed, so this needs a mistaken or compromised publisher.
-- There is no official release server or signing key; `neutron update` takes both from the environment, and nothing runs it on a schedule.
+- There is no official release server or signing key; `neutron update` takes both from the environment, packages from `neutron build --update-url`, and nothing runs `neutron update` on a schedule.
+- The first-start download shows a notification, not a progress window.
+- A package's channel can add cores to the per-user store, and the user's other particles may then run them. A package's own code can already write there as the user, so this grants nothing new, but it is why per-machine cores come first in the search order.
