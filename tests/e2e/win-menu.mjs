@@ -41,7 +41,7 @@ const clickAfter = async (act, ms = 5000) => {
 }
 const evaluate = async (expr) => (await request('test.evaluate', { windowId, script: expr })).result?.value
 
-const VK = { CTRL: 0x11, SHIFT: 0x10, N: 0x4e, K: 0x4b, DOWN: 0x28, ENTER: 0x0d, ESC: 0x1b }
+const VK = { CTRL: 0x11, SHIFT: 0x10, N: 0x4e, K: 0x4b, DOWN: 0x28, ENTER: 0x0d, ESC: 0x1b, EQUALS: 0xbb, ADD: 0x6b }
 const keys = (...vks) => console.log(`  ${input('keys', vks.map((v) => v.toString(16)).join(','))}`)
 
 let windowId
@@ -56,6 +56,7 @@ try {
 				submenu: [
 					{ id: 'new', label: 'New Chat', accelerator: 'CmdOrCtrl+Shift+N' },
 					{ id: 'secret', label: 'Secret', accelerator: 'CmdOrCtrl+Shift+K', visible: false },
+					{ id: 'zoom', label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', visible: false },
 					{ type: 'separator' },
 					{ role: 'quit' },
 				],
@@ -83,6 +84,11 @@ try {
 
 	const hidden = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.K))
 	report(hidden?.id === 'secret', "a hidden item's accelerator still chooses it", JSON.stringify(hidden))
+	// Plus is the +/= key with or without Shift, and the keypad +.
+	for (const [name, combo] of [['Ctrl+=', [VK.CTRL, VK.EQUALS]], ['Ctrl+Shift+=', [VK.CTRL, VK.SHIFT, VK.EQUALS]], ['Ctrl+keypad +', [VK.CTRL, VK.ADD]]]) {
+		const zoom = await clickAfter(() => keys(...combo))
+		report(zoom?.id === 'zoom', `pressing ${name} chooses the CmdOrCtrl+Plus item`, JSON.stringify(zoom))
+	}
 	const again = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.N))
 	report(again?.id === 'new', 'pressing Ctrl+Shift+N again chooses New Chat again', JSON.stringify(again))
 

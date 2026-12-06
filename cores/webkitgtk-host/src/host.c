@@ -523,18 +523,28 @@ static gboolean set_accel(AppItem *item, const char *text, char **error) {
   return TRUE;
 }
 
-// Drops separators left first, last, or doubled by left-out items.
+// Drops separators that would show first, last, or next to each other once
+// hidden items are left out. Hidden items stay, for their accelerators.
 static void tidy_separators(GPtrArray *items) {
+  gboolean shown_since = FALSE;  // a shown item since the start or the last kept separator
+  gint last_kept = -1;
   for (guint i = 0; i < items->len;) {
     AppItem *item = g_ptr_array_index(items, i);
-    gboolean after = i == 0 || ((AppItem *)g_ptr_array_index(items, i - 1))->kind == ITEM_SEPARATOR;
-    if (item->kind == ITEM_SEPARATOR && (after || i == items->len - 1))
-      g_ptr_array_remove_index(items, i);
-    else
-      i++;
+    if (item->kind == ITEM_SEPARATOR) {
+      if (!shown_since) {
+        g_ptr_array_remove_index(items, i);
+        continue;
+      }
+      shown_since = FALSE;
+      last_kept = (gint)i;
+    } else if (item->visible) {
+      shown_since = TRUE;
+    }
+    i++;
   }
-  if (items->len && ((AppItem *)g_ptr_array_index(items, items->len - 1))->kind == ITEM_SEPARATOR)
-    g_ptr_array_remove_index(items, items->len - 1);
+  // A kept separator with nothing shown after it would end the menu.
+  if (!shown_since && last_kept >= 0)
+    g_ptr_array_remove_index(items, (guint)last_kept);
 }
 
 static GPtrArray *parse_app_items(JsonArray *list, int depth, int *count, char **error) {
@@ -575,7 +585,8 @@ static GPtrArray *parse_app_items(JsonArray *list, int depth, int *count, char *
       *error = g_strdup("bad accelerator");
       goto fail;
     }
-    const char *accel_text = accel ? json_node_get_string(accel) : NULL;
+    // An empty accelerator is the same as none.
+    const char *accel_text = accel && *json_node_get_string(accel) ? json_node_get_string(accel) : NULL;
     if (json_object_has_member(o, "role")) {
       JsonNode *role = json_object_get_member(o, "role");
       const char *name = json_node_get_value_type(role) == G_TYPE_STRING ? json_node_get_string(role) : "";
@@ -609,6 +620,7 @@ static GPtrArray *parse_app_items(JsonArray *list, int depth, int *count, char *
         goto fail;
       }
       item->kind = ITEM_SUBMENU;
+      item->visible = TRUE;  // visible applies to items, not submenus
       item->items = parse_app_items(json_node_get_array(sub), depth + 1, count, error);
       if (!item->items)
         goto fail;
@@ -796,9 +808,16 @@ static GMenu *build_gmenu(GPtrArray *items, Window *w, GSimpleActionGroup *group
       char *accel = gtk_accelerator_name(item->keyval, item->mods);
       g_menu_item_set_attribute(entry, "accel", "s", accel);
       g_free(accel);
-      if (item->bind)
+      if (item->bind) {
         gtk_shortcut_controller_add_shortcut(
             shortcuts, gtk_shortcut_new(gtk_keyval_trigger_new(item->keyval, item->mods), gtk_named_action_new(detailed)));
+        // Plus is the +/= key with or without Shift, and the keypad +.
+        if (!strcmp(item->key, "plus"))
+          for (guint k = 0; k < 2; k++)
+            gtk_shortcut_controller_add_shortcut(
+                shortcuts, gtk_shortcut_new(gtk_keyval_trigger_new(k ? GDK_KEY_KP_Add : GDK_KEY_equal, item->mods),
+                                            gtk_named_action_new(detailed)));
+      }
     }
     // A hidden item keeps its action and shortcut but is not shown.
     if (item->visible)
