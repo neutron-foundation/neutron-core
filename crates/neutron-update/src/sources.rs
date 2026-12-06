@@ -40,8 +40,13 @@ impl PackageSource {
     /// The file name of this channel's anti-rollback state (see
     /// [`crate::accept_manifest`]), kept apart from every other channel's.
     pub fn state_name(&self) -> String {
+        format!("{}.{}.state.json", self.channel, self.id())
+    }
+
+    /// 16 hex characters that name this channel apart from every other.
+    pub fn id(&self) -> String {
         let id = Sha256::digest(format!("{}\0{}\0{}", self.url, self.keys.join(","), self.channel));
-        format!("{}.{}.state.json", self.channel, &hex::encode(id)[..16])
+        hex::encode(id)[..16].to_owned()
     }
 
     pub fn manifest_url(&self) -> String {

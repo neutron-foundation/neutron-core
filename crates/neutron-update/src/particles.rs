@@ -3,16 +3,18 @@
 //! package, or a signed `.app`, so newer versions from the package's own
 //! channel are installed per user, under the Neutron data directory:
 //!
-//! - `particles/<id>/update-source.json`: the channel the packaged particle
-//!   names, where the package is, and the packaged version
-//!   ([`ParticleRegistration`]). Written by each packaged start.
-//! - `particles/<id>/versions/<version>/`: installed updates. Dot names are
-//!   partial installs or versions being removed.
+//! - `particles/<id>/update-source.json`: one [`ParticleRegistration`] per
+//!   installed package of the particle (a `.deb` and an AppImage, or a
+//!   stable and a beta build, are two), keyed by where the package is.
+//!   Written by each packaged start.
+//! - `particles/<id>/versions/<channel>/<version>/`: installed updates, in a
+//!   directory per channel ([`PackageSource::id`]), so two channels' builds
+//!   of one version never meet. Dot names are partial installs or versions
+//!   being removed.
 //!
-//! A packaged start runs the newest installed version that is newer than
-//! the package and came from its channel, holding a lease on it
-//! ([`lease_particle`]) so that [`remove_particle_version`] never removes a
-//! version that is running.
+//! A packaged start runs the newest installed update from its channel that
+//! is newer than the package, holding a lease on it ([`lease_particle`]) so
+//! that [`remove_particle_version`] never removes a version that is running.
 
 use crate::sources::PackageSource;
 use crate::write_atomic;
@@ -30,70 +32,121 @@ pub struct ParticleRegistration {
     #[serde(flatten)]
     pub source: PackageSource,
     /// The package: the particle directory, or the AppImage file. Once it
-    /// is gone the app was uninstalled, and its updates go too.
+    /// is gone that package was uninstalled.
     pub packaged: PathBuf,
     /// The packaged particle's version. Only newer releases are installed.
     pub version: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Registrations {
+    packages: Vec<ParticleRegistration>,
 }
 
 fn particle_dir(data: &Path, id: &str) -> PathBuf {
     data.join("particles").join(id)
 }
 
-/// Where the updates of particle `id` are installed, one directory per
-/// version.
-pub fn versions_dir(data: &Path, id: &str) -> PathBuf {
+/// Where particle `id`'s updates from every channel are installed.
+pub fn versions_root(data: &Path, id: &str) -> PathBuf {
     particle_dir(data, id).join("versions")
 }
 
-/// Records `registration` for particle `id`, unless it is already recorded.
-pub fn register_particle(data: &Path, id: &str, registration: &ParticleRegistration) -> io::Result<()> {
+/// Where particle `id`'s updates from `source` are installed, one
+/// directory per version.
+pub fn versions_dir(data: &Path, id: &str, source: &PackageSource) -> PathBuf {
+    versions_root(data, id).join(source.id())
+}
+
+fn read_registrations(path: &Path) -> io::Result<Vec<ParticleRegistration>> {
+    let r: Registrations = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
+    Ok(r.packages.into_iter().map(|r| ParticleRegistration { source: PackageSource::new(r.source.url, r.source.keys, r.source.channel), ..r }).collect())
+}
+
+/// Changes particle `id`'s registrations under its lock. An empty list
+/// removes the file.
+fn change(data: &Path, id: &str, f: impl FnOnce(&mut Vec<ParticleRegistration>)) -> io::Result<()> {
     if !crate::usage::valid_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid particle ID {id:?}")));
     }
-    let path = particle_dir(data, id).join(UPDATE_SOURCE_FILE);
-    // A path that is not UTF-8 cannot be recorded.
-    let bytes = serde_json::to_vec_pretty(registration).map_err(io::Error::other)?;
-    if fs::read(&path).is_ok_and(|old| old == bytes) {
+    let dir = particle_dir(data, id);
+    fs::create_dir_all(&dir)?;
+    let lock = fs::File::create(dir.join(".update-source.lock"))?;
+    lock.lock()?;
+    let path = dir.join(UPDATE_SOURCE_FILE);
+    let mut list = match read_registrations(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        // A damaged file is replaced: every start writes its own entry again.
+        other => other.unwrap_or_default(),
+    };
+    let before = list.clone();
+    f(&mut list);
+    if list == before {
         return Ok(());
     }
-    write_atomic(&path, &bytes)
-}
-
-/// Forgets particle `id`'s registration, so `neutron update` stops
-/// updating it.
-pub fn forget_particle(data: &Path, id: &str) -> io::Result<()> {
-    match fs::remove_file(particle_dir(data, id).join(UPDATE_SOURCE_FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    if list.is_empty() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
     }
+    // A path that is not UTF-8 cannot be recorded.
+    write_atomic(&path, &serde_json::to_vec_pretty(&Registrations { packages: list }).map_err(io::Error::other)?)
 }
 
-/// Every registered particle with its registration, sorted by ID. A
-/// registration that cannot be read is an error in its entry.
-pub fn registered_particles(data: &Path) -> Vec<(String, io::Result<ParticleRegistration>)> {
+/// Records `registration` for particle `id`, replacing the entry for the
+/// same package.
+pub fn register_particle(data: &Path, id: &str, registration: &ParticleRegistration) -> io::Result<()> {
+    change(data, id, |list| {
+        match list.iter_mut().find(|r| r.packaged == registration.packaged) {
+            Some(r) => *r = registration.clone(),
+            None => list.push(registration.clone()),
+        }
+    })
+}
+
+/// Forgets the package at `packaged` of particle `id`, so `neutron update`
+/// stops updating it for that package. With `only`, only when its entry
+/// is still exactly that.
+pub fn forget_particle(data: &Path, id: &str, packaged: &Path, only: Option<&ParticleRegistration>) -> io::Result<()> {
+    change(data, id, |list| list.retain(|r| r.packaged != packaged || only.is_some_and(|o| o != r)))
+}
+
+/// Every registered particle with its packages, sorted by ID. A file that
+/// cannot be read is an error in its entry.
+pub fn registered_particles(data: &Path) -> Vec<(String, io::Result<Vec<ParticleRegistration>>)> {
     let Ok(entries) = fs::read_dir(data.join("particles")) else { return Vec::new() };
     let mut out: Vec<_> = entries
         .flatten()
         .filter_map(|e| {
             let id = e.file_name().to_str().filter(|id| crate::usage::valid_id(id))?.to_owned();
-            let path = e.path().join(UPDATE_SOURCE_FILE);
-            let bytes = match fs::read(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-                other => other,
-            };
-            let parsed = bytes.and_then(|b| serde_json::from_slice::<ParticleRegistration>(&b).map_err(io::Error::other));
-            Some((id, parsed.map(|r| ParticleRegistration { source: PackageSource::new(r.source.url, r.source.keys, r.source.channel), ..r })))
+            match read_registrations(&e.path().join(UPDATE_SOURCE_FILE)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                other => Some((id, other)),
+            }
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
-/// The installed versions of particle `id`, oldest first. Names that are
-/// not semantic versions, and dot names, are left out.
-pub fn particle_versions(data: &Path, id: &str) -> Vec<(semver::Version, PathBuf)> {
-    let Ok(entries) = fs::read_dir(versions_dir(data, id)) else { return Vec::new() };
+/// The channel directories under particle `id`'s versions, by name
+/// ([`PackageSource::id`]). Dot names are left out.
+pub fn channel_dirs(data: &Path, id: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(versions_root(data, id)) else { return Vec::new() };
+    let mut out: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_str().filter(|n| !n.starts_with('.'))?.to_owned(), e.path())))
+        .filter(|(_, p)| p.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The installed versions in a versions directory, oldest first. Names
+/// that are not semantic versions, and dot names, are left out.
+pub fn particle_versions(dir: &Path) -> Vec<(semver::Version, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<_> = entries
         .flatten()
         .filter_map(|e| Some((semver::Version::parse(e.file_name().to_str()?).ok()?, e.path())))
@@ -172,45 +225,50 @@ mod tests {
     use super::*;
     use crate::testutil::tempdir;
 
-    fn registration(url: &str) -> ParticleRegistration {
-        ParticleRegistration {
-            source: PackageSource::new(url.into(), ["AB".repeat(32)], "stable".into()),
-            packaged: "/opt/chat/particle".into(),
-            version: "1.0.0".into(),
-        }
+    fn registration(url: &str, packaged: &str) -> ParticleRegistration {
+        ParticleRegistration { source: PackageSource::new(url.into(), ["AB".repeat(32)], "stable".into()), packaged: packaged.into(), version: "1.0.0".into() }
     }
 
     #[test]
-    fn registers_and_lists_particles() {
+    fn registers_one_entry_per_package() {
         let tmp = tempdir();
         let data = tmp.path();
-        register_particle(data, "com.example.chat", &registration("https://a.example")).unwrap();
-        register_particle(data, "com.example.mail", &registration("https://b.example")).unwrap();
-        fs::create_dir_all(data.join("particles/com.example.none")).unwrap();
+        let (deb, image) = (registration("https://a.example", "/opt/chat"), registration("https://b.example", "/home/u/Chat.AppImage"));
+        register_particle(data, "com.example.chat", &deb).unwrap();
+        register_particle(data, "com.example.chat", &image).unwrap();
+        // A newer start of the same package replaces its entry only.
+        let newer = ParticleRegistration { version: "1.1.0".into(), ..deb.clone() };
+        register_particle(data, "com.example.chat", &newer).unwrap();
+        register_particle(data, "com.example.mail", &deb).unwrap();
         fs::create_dir_all(data.join("particles/com.example.bad")).unwrap();
         fs::write(data.join("particles/com.example.bad/update-source.json"), "{").unwrap();
-        assert!(register_particle(data, "../evil", &registration("https://a.example")).is_err());
+        assert!(register_particle(data, "../evil", &deb).is_err());
         let list = registered_particles(data);
         let ids: Vec<&str> = list.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["com.example.bad", "com.example.chat", "com.example.mail"]);
         assert!(list[0].1.is_err());
+        let chat = list[1].1.as_ref().unwrap();
+        assert_eq!(chat, &[newer.clone(), image.clone()]);
         // Keys come back normalized, as PackageSource compares them.
-        assert_eq!(list[1].1.as_ref().unwrap().source.keys, ["ab".repeat(32)]);
-        forget_particle(data, "com.example.chat").unwrap();
-        forget_particle(data, "com.example.chat").unwrap();
-        assert_eq!(registered_particles(data).len(), 2);
+        assert_eq!(chat[0].source.keys, ["ab".repeat(32)]);
+        // A stale entry is not forgotten once the package registered again.
+        forget_particle(data, "com.example.chat", Path::new("/opt/chat"), Some(&deb)).unwrap();
+        forget_particle(data, "com.example.chat", Path::new("/opt/chat"), None).unwrap();
+        assert_eq!(registered_particles(data)[1].1.as_ref().unwrap(), std::slice::from_ref(&image));
+        forget_particle(data, "com.example.chat", Path::new("/home/u/Chat.AppImage"), None).unwrap();
+        assert!(!data.join("particles/com.example.chat").join(UPDATE_SOURCE_FILE).exists());
+        assert_ne!(versions_dir(data, "com.example.chat", &deb.source), versions_dir(data, "com.example.chat", &image.source));
     }
 
     #[test]
     fn lists_versions_and_removes_only_unleased_ones() {
         let tmp = tempdir();
-        let data = tmp.path();
-        let versions = versions_dir(data, "com.example.chat");
+        let versions = tmp.join("versions");
         for v in ["1.10.0", "1.9.0", "1.2.0-beta.1", "junk", ".1.0.0.removing"] {
             fs::create_dir_all(versions.join(v)).unwrap();
             fs::write(versions.join(v).join("particle.json"), "{}").unwrap();
         }
-        let listed: Vec<String> = particle_versions(data, "com.example.chat").into_iter().map(|(v, _)| v.to_string()).collect();
+        let listed: Vec<String> = particle_versions(&versions).into_iter().map(|(v, _)| v.to_string()).collect();
         assert_eq!(listed, ["1.2.0-beta.1", "1.9.0", "1.10.0"]);
 
         let running = versions.join("1.9.0");

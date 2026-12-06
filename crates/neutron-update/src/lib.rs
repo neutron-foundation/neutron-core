@@ -15,7 +15,8 @@ mod usage;
 
 pub use fetch::{download_verified, download_verified_with, extract_tar_gz, fetch_bytes, fetch_manifest, install_core, install_core_with, install_particle};
 pub use particles::{
-    forget_particle, lease_particle, particle_versions, register_particle, registered_particles, remove_particle_version, versions_dir, ParticleLease,
+    channel_dirs, forget_particle, lease_particle, particle_versions, register_particle, registered_particles, remove_particle_version, versions_dir,
+    versions_root, ParticleLease,
     ParticleRegistration, UPDATE_SOURCE_FILE,
 };
 pub use sources::{core_source, forget_core, record_source, sources_in_use, PackageSource, SOURCES_FILE};

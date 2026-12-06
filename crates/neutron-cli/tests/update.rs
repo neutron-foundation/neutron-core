@@ -474,11 +474,15 @@ fn packaged_particle_updates_from_its_channel() {
     };
     let start = || neutron(&["run", package.to_str().unwrap(), "--install-cores"]);
     let versions = env.dir.join("data/particles").join(id).join("versions");
-    let listed = || {
-        let mut v: Vec<String> = fs::read_dir(&versions).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    // Versions from every channel, as "<channel dir>/<version>" paths.
+    let paths = || {
+        let mut v: Vec<PathBuf> = fs::read_dir(&versions)
+            .map(|r| r.flatten().flat_map(|c| fs::read_dir(c.path()).into_iter().flatten().flatten().map(|e| e.path())).collect())
+            .unwrap_or_default();
         v.sort();
         v
     };
+    let listed = || paths().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
 
     // The first start installs the core and registers the particle.
     publish(1, "1.0.0", particle_json("1.0.0"));
@@ -498,7 +502,7 @@ fn packaged_particle_updates_from_its_channel() {
     assert!(text(&out).contains(&format!("install particle {id} 1.1.0")), "{}", text(&out));
     assert_eq!(listed(), ["1.1.0"]);
     // It carries the package's channel, not the archive's file.
-    let copied: Value = serde_json::from_slice(&fs::read(versions.join("1.1.0/.neutron-channel.json")).unwrap()).unwrap();
+    let copied: Value = serde_json::from_slice(&fs::read(paths()[0].join(".neutron-channel.json")).unwrap()).unwrap();
     assert_eq!(copied["url"], channel["url"]);
     let out = start();
     assert!(text(&out).contains("running Self Update 1.1.0, an update of the packaged 1.0.0"), "{}", text(&out));
@@ -531,12 +535,41 @@ fn packaged_particle_updates_from_its_channel() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(listed().is_empty(), "{:?}", listed());
 
-    // Uninstalling the package removes its updates and registration.
     // (A start records the package's version again.)
     fs::write(package.join("particle.json"), particle_json("1.0.0")).unwrap();
     start();
     let out = neutron(&["update"]);
     assert_eq!(listed(), ["1.3.0"], "{}", text(&out));
+
+    // A second package of the same particle on another channel (a beta
+    // build) is registered beside it and leaves its update alone.
+    let beta = env.dir.join("beta");
+    fs::create_dir_all(beta.join("app")).unwrap();
+    fs::write(beta.join("particle.json"), particle_json("1.0.0")).unwrap();
+    let beta_channel = json!({ "url": file_url(&env.dir.join("beta-server")), "keys": [env.key.public().to_hex()], "channel": "stable" });
+    fs::write(beta.join(".neutron-channel.json"), beta_channel.to_string()).unwrap();
+    let out = neutron(&["run", beta.to_str().unwrap(), "--install-cores"]);
+    assert!(!text(&out).contains("an update of"), "{}", text(&out));
+    let registered: Value = serde_json::from_slice(&fs::read(env.dir.join("data/particles").join(id).join("update-source.json")).unwrap()).unwrap();
+    assert_eq!(registered["packages"].as_array().unwrap().len(), 2, "{registered}");
+    // Its channel offers the same 1.3.0, which goes in its own directory.
+    fs::create_dir_all(env.dir.join("beta-server")).unwrap();
+    for f in ["stable.json", "stable.json.sig"] {
+        fs::copy(env.dir.join("server").join(f), env.dir.join("beta-server").join(f)).unwrap();
+    }
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(listed(), ["1.3.0", "1.3.0"], "{}", text(&out));
+    // Uninstalling the beta forgets it; the other package keeps its update.
+    fs::remove_dir_all(&beta).unwrap();
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("removed the updates of"), "{}", text(&out));
+    assert_eq!(listed(), ["1.3.0"], "{}", text(&out));
+    let out = start();
+    assert!(text(&out).contains("not running Self Update 1.3.0"), "{}", text(&out));
+
+    // Uninstalling the last package removes its updates and registration.
     fs::remove_dir_all(&package).unwrap();
     let out = neutron(&["update"]);
     assert!(text(&out).contains(&format!("removed the updates of {id}")), "{}", text(&out));
