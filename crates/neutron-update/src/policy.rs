@@ -2,7 +2,7 @@
 //! halted or revoked releases, and reporting of insecure installed cores.
 
 use crate::manifest::{CoreRelease, Manifest};
-use crate::{install_core, write_atomic, Error, Result};
+use crate::{install_core, with_metadata_lock, write_atomic, Error, Result};
 use neutron_manager::{EngineRequirement, EngineVersion, InstalledCore, Store};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -221,17 +221,26 @@ pub fn plan_core_updates(manifest: &Manifest, installed: &[InstalledCore], platf
 /// installed from.
 pub const CHANNELS_FILE: &str = "channels.json";
 
-fn read_channels(root: &Path) -> BTreeMap<String, String> {
+pub(crate) fn read_channels(root: &Path) -> BTreeMap<String, String> {
     fs::read(root.join(CHANNELS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+pub(crate) fn write_channels(root: &Path, channels: &BTreeMap<String, String>) -> io::Result<()> {
+    write_atomic(&root.join(CHANNELS_FILE), &serde_json::to_vec_pretty(channels).expect("map serializes"))
+}
+
+/// Records that the core `dir_name` in `root` came from the user's
+/// `channel`, which takes it over from any package channel.
 pub(crate) fn record_channel(root: &Path, dir_name: &str, channel: &str) -> io::Result<()> {
-    let mut channels = read_channels(root);
-    if channels.get(dir_name).map(String::as_str) == Some(channel) {
-        return Ok(());
-    }
-    channels.insert(dir_name.to_owned(), channel.to_owned());
-    write_atomic(&root.join(CHANNELS_FILE), &serde_json::to_vec_pretty(&channels).expect("map serializes"))
+    with_metadata_lock(root, || {
+        crate::sources::forget_source_unlocked(root, dir_name)?;
+        let mut channels = read_channels(root);
+        if channels.get(dir_name).map(String::as_str) == Some(channel) {
+            return Ok(());
+        }
+        channels.insert(dir_name.to_owned(), channel.to_owned());
+        write_channels(root, &channels)
+    })
 }
 
 /// The channel an installed core came from, or `None` if it was installed
@@ -257,23 +266,13 @@ pub fn channels_in_use(installed: &[InstalledCore]) -> Vec<String> {
 /// accepted manifest, for each store root the updater manages. Entries are
 /// never dropped: a release once revoked stays revoked.
 pub fn record_revocations(root: &Path, manifest: &Manifest) -> io::Result<()> {
-    add_revocations(root, manifest, |_| true)
+    with_metadata_lock(root, || add_revocations(root, manifest))
 }
 
-/// [`record_revocations`] for a package channel ([`crate::PackageSource`]),
-/// which may revoke only the cores it installed: `cores`.
-pub fn record_revocations_for(root: &Path, manifest: &Manifest, cores: &[InstalledCore]) -> io::Result<()> {
-    let names: Vec<String> = cores.iter().map(|c| InstalledCore::dir_name(&c.info)).collect();
-    if !manifest.cores.iter().any(|r| r.insecure && names.contains(&r.label())) {
-        return Ok(());
-    }
-    add_revocations(root, manifest, |label| names.iter().any(|n| n == label))
-}
-
-fn add_revocations(root: &Path, manifest: &Manifest, allowed: impl Fn(&str) -> bool) -> io::Result<()> {
+fn add_revocations(root: &Path, manifest: &Manifest) -> io::Result<()> {
     let mut list = neutron_manager::revoked(root);
     let before = list.len();
-    for r in manifest.cores.iter().filter(|r| r.insecure && allowed(&r.label())) {
+    for r in manifest.cores.iter().filter(|r| r.insecure) {
         let name = r.label();
         if !list.contains(&name) {
             list.push(name);
@@ -305,7 +304,8 @@ pub fn apply_action(store: &Store, root: &Path, action: &Action, channel: &str, 
                     format!("not rolling back {}: {}-{to} is not installed", remove.dir.display(), remove.info.engine),
                 )));
             }
-            Ok(store.remove(remove)?)
+            store.remove(remove)?;
+            Ok(crate::sources::forget_core_of(remove)?)
         }
     }
 }

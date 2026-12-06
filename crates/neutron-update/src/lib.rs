@@ -13,7 +13,7 @@ mod sources;
 mod usage;
 
 pub use fetch::{download_verified, download_verified_with, extract_tar_gz, fetch_bytes, fetch_manifest, install_core, install_core_with, install_particle};
-pub use sources::{core_source, record_source, sources_in_use, PackageSource, SOURCES_FILE};
+pub use sources::{core_source, forget_core, record_source, sources_in_use, PackageSource, SOURCES_FILE};
 pub use keys::{sign_manifest, PublicKey, SecretKey};
 pub use manifest::{
     accept_manifest, allow_file_urls, load_last_seen, verify_manifest, Archive, CoreRelease, LastSeen, Manifest, ParticleRelease,
@@ -21,7 +21,7 @@ pub use manifest::{
 };
 pub use policy::{
     apply_action, channels_in_use, core_channel, current_platform, in_rollout, insecure_installed, major, plan_core_updates,
-    record_revocations, record_revocations_for, rollout_bucket, select_core, select_for_requirement, CHANNELS_FILE,
+    record_revocations, rollout_bucket, select_core, select_for_requirement, CHANNELS_FILE,
     Action, InsecureCore, MachineId,
 };
 pub use usage::{collect_garbage, collect_garbage_of, gc_candidates, read_usage, record_use, usage_file, GcReport, GC_AGE};
@@ -114,6 +114,17 @@ pub fn unix_now() -> u64 {
 
 /// Writes a file by writing a sibling temporary file and renaming it over
 /// the target, so readers never see a partial file.
+/// Runs `f` holding `root`'s metadata lock, which every read-modify-write
+/// of `channels.json`, `sources.json`, and `revoked.json` takes, so
+/// concurrent updaters and first starts never drop each other's entries.
+/// Not reentrant: `f` must not take it again.
+fn with_metadata_lock<T>(root: &std::path::Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    std::fs::create_dir_all(root)?;
+    let lock = std::fs::File::create(root.join(".metadata.lock"))?;
+    lock.lock()?;
+    f()
+}
+
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;

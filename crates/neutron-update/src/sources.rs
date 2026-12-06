@@ -5,7 +5,7 @@
 //! channel speaks only for the cores it installed: it may update, roll
 //! back, and revoke those, and nothing else.
 
-use crate::write_atomic;
+use crate::{with_metadata_lock, write_atomic};
 use neutron_manager::InstalledCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,24 +57,52 @@ fn write_sources(root: &Path, sources: &BTreeMap<String, PackageSource>) -> io::
     write_atomic(&root.join(SOURCES_FILE), &serde_json::to_vec_pretty(sources).expect("map serializes"))
 }
 
-/// Records that the core `dir_name` in `root` came from `source`.
+/// Records that the core `dir_name` in `root` came from `source`, and from
+/// no channel of the user's.
 pub fn record_source(root: &Path, dir_name: &str, source: &PackageSource) -> io::Result<()> {
-    let mut sources = read_sources(root);
-    if sources.get(dir_name) == Some(source) {
-        return Ok(());
-    }
-    sources.insert(dir_name.to_owned(), source.clone());
-    write_sources(root, &sources)
+    with_metadata_lock(root, || {
+        forget_channel_unlocked(root, dir_name)?;
+        let mut sources = read_sources(root);
+        if sources.get(dir_name) == Some(source) {
+            return Ok(());
+        }
+        sources.insert(dir_name.to_owned(), source.clone());
+        write_sources(root, &sources)
+    })
 }
 
-/// Forgets where the core `dir_name` in `root` came from, as when a channel
-/// the user chose installs it again.
-pub(crate) fn forget_source(root: &Path, dir_name: &str) -> io::Result<()> {
+/// Forgets where the core `dir_name` in `root` came from, for a core that
+/// was removed or replaced by hand, so no channel adopts a later core of
+/// the same name.
+pub fn forget_core(root: &Path, dir_name: &str) -> io::Result<()> {
+    with_metadata_lock(root, || {
+        forget_source_unlocked(root, dir_name)?;
+        forget_channel_unlocked(root, dir_name)
+    })
+}
+
+/// [`forget_core`] for an installed (or just removed) core.
+pub(crate) fn forget_core_of(core: &InstalledCore) -> io::Result<()> {
+    match core.dir.parent() {
+        Some(root) => forget_core(root, &InstalledCore::dir_name(&core.info)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn forget_source_unlocked(root: &Path, dir_name: &str) -> io::Result<()> {
     let mut sources = read_sources(root);
     if sources.remove(dir_name).is_none() {
         return Ok(());
     }
     write_sources(root, &sources)
+}
+
+fn forget_channel_unlocked(root: &Path, dir_name: &str) -> io::Result<()> {
+    let mut channels = crate::policy::read_channels(root);
+    if channels.remove(dir_name).is_none() {
+        return Ok(());
+    }
+    crate::policy::write_channels(root, &channels)
 }
 
 /// The package channel an installed core came from, if any.

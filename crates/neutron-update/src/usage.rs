@@ -149,7 +149,7 @@ pub fn collect_garbage_of(store: &Store, cores: &[InstalledCore], data_dir: &Pat
     let usage = read_usage(data_dir)?;
     let mut report = GcReport::default();
     for core in gc_candidates(cores, &usage, now, GC_AGE, Some(manifest)) {
-        match store.remove(&core) {
+        match store.remove(&core).and_then(|()| crate::sources::forget_core_of(&core)) {
             Ok(()) => report.removed.push(core),
             Err(e) => report.failed.push((core, e)),
         }

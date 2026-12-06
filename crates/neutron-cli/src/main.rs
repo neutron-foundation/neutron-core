@@ -167,6 +167,8 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 _ => return Err("usage: neutron cores install <dir> [--root DIR]".into()),
             };
             let core = store.install_dir(&PathBuf::from(src), &root).map_err(|e| e.to_string())?;
+            // Installed by hand: no channel updates or revokes it.
+            neutron_update::forget_core(&root, &neutron_manager::InstalledCore::dir_name(&core.info)).map_err(|e| e.to_string())?;
             println!("{}", core.dir.display());
             Ok(0)
         }
@@ -177,6 +179,9 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                 .find(|c| format!("{}-{}", c.info.engine, c.info.version) == *name)
                 .ok_or_else(|| format!("no installed core {name}"))?;
             store.remove(&core).map_err(|e| e.to_string())?;
+            if let Some(root) = core.dir.parent() {
+                neutron_update::forget_core(root, name).map_err(|e| e.to_string())?;
+            }
             Ok(0)
         }
         _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run]".into()),

@@ -16,7 +16,7 @@ use neutron_manager::Store;
 use neutron_manager::InstalledCore;
 use neutron_update::{
     allow_file_urls, apply_action, channels_in_use, collect_garbage_of, core_source, current_platform, fetch_manifest, insecure_installed, install_core,
-    plan_core_updates, record_revocations, record_revocations_for, record_source, sources_in_use, unix_now, Action, MachineId, PackageSource, PublicKey,
+    forget_core, plan_core_updates, record_revocations, record_source, sources_in_use, unix_now, Action, MachineId, PackageSource, PublicKey,
 };
 use std::path::{Path, PathBuf};
 
@@ -72,7 +72,15 @@ pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, 
     let apps = !sources_in_use(&store.list()).is_empty();
     let mut failed = false;
     if std::env::var_os("NEUTRON_UPDATE_URL").is_some() || !apps {
-        failed |= update_from_env(store, data_dir, options)? != 0;
+        match update_from_env(store, data_dir, options) {
+            Ok(code) => failed |= code != 0,
+            // With no app channels to run, a bad setting is the result.
+            Err(e) if !apps => return Err(e),
+            Err(e) => {
+                eprintln!("neutron: {e}");
+                failed = true;
+            }
+        }
     }
     if apps {
         failed |= update_app_channels(store, data_dir, options.dry_run);
@@ -127,13 +135,22 @@ fn update_from_env(store: &Store, data_dir: &Path, options: &Options) -> Result<
             }
         };
         println!("channel {channel}: serial {}", manifest.serial);
+        // The user's channel revokes for every core, an app's too: in the
+        // root it installs into, and in every root holding a core it marks
+        // insecure, since each root's revoked.json covers only that root.
+        let insecure = insecure_installed(&manifest, &store.list());
         if !options.dry_run {
-            if let Err(e) = record_revocations(&options.root, &manifest) {
-                eprintln!("neutron: recording revocations: {e}");
-                failed = true;
+            let mut roots = vec![options.root.clone()];
+            roots.extend(insecure.iter().filter_map(|bad| bad.core.dir.parent().map(Path::to_path_buf)));
+            roots.dedup();
+            for root in roots.iter().enumerate().filter(|(i, r)| !roots[..*i].contains(r)).map(|(_, r)| r) {
+                if let Err(e) = record_revocations(root, &manifest) {
+                    eprintln!("neutron: recording revocations in {}: {e}", root.display());
+                    failed = true;
+                }
             }
         }
-        for bad in insecure_installed(&manifest, &users_cores(store)) {
+        for bad in insecure {
             let advisory = bad.advisory.map(|a| format!(": {a}")).unwrap_or_default();
             println!("insecure {}-{}{advisory}", bad.core.info.engine, bad.core.info.version);
         }
@@ -204,6 +221,17 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
     let mut failed = false;
     for source in sources_in_use(&store.list()) {
         let label = format!("app channel {} at {}", source.channel, source.url);
+        // One writer at a time: first starts (bootstrap.rs) take this lock
+        // too, so a core is not installed or taken over mid-plan.
+        let lock = std::fs::File::create(state.join("install.lock")).and_then(|f| f.lock().map(|()| f));
+        let _lock = match lock {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("neutron: {label}: locking {}: {e}", state.display());
+                failed = true;
+                continue;
+            }
+        };
         let keys: Result<Vec<PublicKey>, _> = source.keys.iter().map(|k| PublicKey::from_hex(k)).collect();
         let (Ok(keys), true) = (keys, neutron_manager::valid_engine(&source.channel)) else {
             eprintln!("neutron: skipping {label}: bad keys or channel name in {}", neutron_update::SOURCES_FILE);
@@ -225,17 +253,38 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
             let advisory = bad.advisory.map(|a| format!(": {a}")).unwrap_or_default();
             println!("insecure {}-{}{advisory}", bad.core.info.engine, bad.core.info.version);
         }
-        if !dry_run {
-            if let Err(e) = record_revocations_for(&root, &manifest, &cores) {
-                eprintln!("neutron: recording revocations: {e}");
-                failed = true;
-            }
-        }
+        // What this channel may not touch: a version someone else installed
+        // (it would replace their core), and anything any store revoked.
+        let revoked: Vec<String> = store.roots.iter().flat_map(|r| neutron_manager::revoked(r)).collect();
+        let installed = |name: &str| store.list().iter().any(|c| InstalledCore::dir_name(&c.info) == name);
         for action in plan_core_updates(&manifest, &cores, platform, &machine) {
-            let what = match &action {
-                Action::Install(r) => format!("install {}-{}", r.engine, r.version),
-                Action::RollBack { remove, to } => format!("remove {}-{} (falls back to {to})", remove.info.engine, remove.info.version),
+            let (what, skip) = match &action {
+                Action::Install(r) => {
+                    let name = format!("{}-{}", r.engine, r.version);
+                    let skip = if revoked.contains(&name) {
+                        Some("it is revoked")
+                    } else if installed(&name) {
+                        Some("another channel or the user installed it")
+                    } else {
+                        None
+                    };
+                    (format!("install {name}"), skip)
+                }
+                Action::RollBack { remove, to } => {
+                    let skip = if revoked.contains(&format!("{}-{to}", remove.info.engine)) {
+                        Some("the version it falls back to is revoked")
+                    } else if core_source(remove).as_ref() != Some(&source) {
+                        Some("it is no longer this channel's")
+                    } else {
+                        None
+                    };
+                    (format!("remove {}-{} (falls back to {to})", remove.info.engine, remove.info.version), skip)
+                }
             };
+            if let Some(why) = skip {
+                println!("not doing {what}: {why}");
+                continue;
+            }
             if dry_run {
                 println!("would {what}");
                 continue;
@@ -251,6 +300,24 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
                 Ok(()) => println!("{what}"),
                 Err(e) => {
                     eprintln!("neutron: {what}: {e}");
+                    failed = true;
+                }
+            }
+        }
+        // The channel revokes nothing for others (revoked.json is shared);
+        // its own insecure cores go, even with nothing to fall back to, and
+        // the app's next start installs a good one.
+        for bad in insecure_installed(&manifest, &own(&source)) {
+            let name = InstalledCore::dir_name(&bad.core.info);
+            if dry_run {
+                println!("would remove insecure {name}");
+                continue;
+            }
+            let removed = store.remove(&bad.core).and_then(|()| forget_core(bad.core.dir.parent().unwrap_or(&root), &name));
+            match removed {
+                Ok(()) => println!("removed insecure {name}"),
+                Err(e) => {
+                    eprintln!("neutron: not removing insecure {name}: {e}");
                     failed = true;
                 }
             }
