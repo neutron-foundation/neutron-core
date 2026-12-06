@@ -11,6 +11,7 @@ on:
       - cores/wkwebview-host/**
       - crates/neutron-launcher/**
       - tests/e2e/mac-app.mjs
+      - tests/e2e/win-*
       - cores/webview2-host/**
       - tests/conformance/**
       - docs/protocol.md
@@ -137,3 +138,11 @@ jobs:
           node tests/conformance/run.mjs "$CORE/neutron-webview2-host.exe" | tee result.txt
           node tests/conformance/storage-isolation.mjs "$CORE/neutron-webview2-host.exe" | tee -a result.txt
           { echo '### Windows: WebView2 core'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Menu bar under real keyboard and mouse input
+        run: node tests/e2e/win-menu.mjs "$CORE/neutron-webview2-host.exe" "$RUNNER_TEMP/windows-menu.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-app-menu
+          path: ${{ runner.temp }}/windows-menu.png
+          if-no-files-found: ignore
