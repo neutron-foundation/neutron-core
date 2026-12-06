@@ -24,7 +24,7 @@ pub use policy::{
     record_revocations, record_revocations_for, rollout_bucket, select_core, select_for_requirement, CHANNELS_FILE,
     Action, InsecureCore, MachineId,
 };
-pub use usage::{collect_garbage, gc_candidates, read_usage, record_use, usage_file, GcReport, GC_AGE};
+pub use usage::{collect_garbage, collect_garbage_of, gc_candidates, read_usage, record_use, usage_file, GcReport, GC_AGE};
 
 use std::fmt;
 use std::io;
