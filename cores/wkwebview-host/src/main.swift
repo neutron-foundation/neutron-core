@@ -118,6 +118,14 @@ final class Channel: @unchecked Sendable {
   private let input: Int32
   private let output: Int32
   private let writeLock = NSLock()
+  // Messages read but not yet handled, and whether the input has closed.
+  // drain() hands them to the main thread's handlers, in order.
+  private let inboxLock = NSLock()
+  private var inbox: [[String: Any]] = []
+  private var inputClosed = false
+  private var closeDelivered = false
+  private var onMessage: (([String: Any]) -> Void)?
+  private var onClose: (() -> Void)?
 
   // Moves the protocol pipes off stdin and stdout so that engine child
   // processes, which inherit the standard streams, cannot write to them.
@@ -145,8 +153,12 @@ final class Channel: @unchecked Sendable {
   }
 
   // Reads frames on a background thread; each message and the final close
-  // arrive on the main thread, in order.
-  func start(onMessage: @escaping @Sendable ([String: Any]) -> Void, onClose: @escaping @Sendable () -> Void) {
+  // arrive on the main thread, in order, through drain(). The main queue
+  // drains the inbox; an open popup menu also does (see PopupMenu), as the
+  // main queue may not run while AppKit tracks a menu.
+  func start(onMessage: @escaping ([String: Any]) -> Void, onClose: @escaping () -> Void) {
+    self.onMessage = onMessage
+    self.onClose = onClose
     Thread.detachNewThread { [self] in
       while let header = readAll(4) {
         let size = header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
@@ -154,10 +166,32 @@ final class Channel: @unchecked Sendable {
         guard let body = size == 0 ? Data() : readAll(Int(size)),
           let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { break }
-        let message = UncheckedBox(object)
-        DispatchQueue.main.async { onMessage(message.value) }
+        inboxLock.lock()
+        inbox.append(object)
+        inboxLock.unlock()
+        DispatchQueue.main.async { self.drain() }
       }
-      DispatchQueue.main.async { onClose() }
+      inboxLock.lock()
+      inputClosed = true
+      inboxLock.unlock()
+      DispatchQueue.main.async { self.drain() }
+    }
+  }
+
+  // Main thread only: handles every message read so far, then the close.
+  func drain() {
+    while true {
+      inboxLock.lock()
+      if inbox.isEmpty {
+        let close = inputClosed && !closeDelivered
+        if close { closeDelivered = true }
+        inboxLock.unlock()
+        if close { onClose?() }
+        return
+      }
+      let message = inbox.removeFirst()
+      inboxLock.unlock()
+      onMessage?(message)
     }
   }
 
@@ -188,11 +222,6 @@ final class Channel: @unchecked Sendable {
   func fail(_ id: Int, _ code: String, _ message: String) {
     send(["id": id, "error": ["code": code, "message": message]])
   }
-}
-
-struct UncheckedBox<T>: @unchecked Sendable {
-  let value: T
-  init(_ value: T) { self.value = value }
 }
 
 // MARK: - particle://app serves the particle's content directory.
@@ -356,8 +385,10 @@ final class Host {
   }
 
   // NSMenu.popUp runs the menu's own loop until it closes. It starts on the
-  // next turn, so the request handler returns first; channel messages are
-  // still handled while it is open.
+  // next turn, so the request handler returns first. It runs inside a main
+  // queue block, so no other main queue block runs until it returns; the
+  // menu's drain timer (PopupMenu.menuWillOpen) handles channel messages
+  // meanwhile.
   func showPopup(_ menu: PopupMenu) {
     popupShowing = true
     DispatchQueue.main.async {
@@ -635,7 +666,7 @@ final class PopupChoice: NSObject {
 }
 
 @MainActor
-final class PopupMenu: NSObject {
+final class PopupMenu: NSObject, NSMenuDelegate {
   let request: Int
   let windowId: Int
   let menu = NSMenu()
@@ -644,6 +675,7 @@ final class PopupMenu: NSObject {
   var items: [String: NSMenuItem] = [:]  // "i,j,..." in the request's items
   var answered = false
   var count = 0
+  var drainTimer: Timer?
 
   init(request: Int, windowId: Int, list: Any?, host: Host) throws {
     self.request = request
@@ -652,6 +684,24 @@ final class PopupMenu: NSObject {
     super.init()
     guard let list = list as? [Any] else { throw MenuError(message: "menu must be an array") }
     try build(list, into: menu, path: "", enabled: true, depth: 1)
+    menu.delegate = self
+  }
+
+  // AppKit tracks the menu in a run loop mode of its own, where the main
+  // queue may not run; a timer in that mode keeps protocol messages (a newer
+  // popup, test.choosePopup, window.close) handled while it is open.
+  func menuWillOpen(_ menu: NSMenu) {
+    guard drainTimer == nil else { return }
+    let channel = host.channel
+    let timer = Timer(timeInterval: 0.05, repeats: true) { _ in channel.drain() }
+    let loop = RunLoop.current
+    for mode in Set([loop.currentMode ?? .eventTracking, .eventTracking, .modalPanel]) { loop.add(timer, forMode: mode) }
+    drainTimer = timer
+  }
+
+  func menuDidClose(_ menu: NSMenu) {
+    drainTimer?.invalidate()
+    drainTimer = nil
   }
 
   func build(_ list: [Any], into menu: NSMenu, path: String, enabled: Bool, depth: Int) throws {
@@ -715,6 +765,7 @@ final class PopupMenu: NSObject {
   // The menu's loop ended. AppKit may send the chosen item's action just
   // after; answer "dismissed" only if it has not come by then.
   func closed() {
+    menuDidClose(menu)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.finish([:]) }
   }
 }
