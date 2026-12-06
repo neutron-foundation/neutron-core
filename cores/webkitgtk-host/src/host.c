@@ -127,6 +127,16 @@ static void finish_not_found(WebKitURISchemeRequest *request) {
 
 static void on_particle_request(WebKitURISchemeRequest *request, gpointer data) {
   (void)data;
+  // Serve only the particle's own pages: the view's URI is already the
+  // target when a navigation to particle://app starts, so this refuses the
+  // scripts, frames, and fetches of any other page in the view.
+  char *viewing = origin_of(webkit_web_view_get_uri(webkit_uri_scheme_request_get_web_view(request)));
+  gboolean own = viewing && !strcmp(viewing, PARTICLE_ORIGIN);
+  g_free(viewing);
+  if (!own) {
+    finish_not_found(request);
+    return;
+  }
   GUri *uri = g_uri_parse(webkit_uri_scheme_request_get_uri(request), G_URI_FLAGS_ENCODED, NULL);
   if (!uri || !settings.content || g_strcmp0(g_uri_get_host(uri), "app") != 0) {
     if (uri)
@@ -248,6 +258,31 @@ static void on_invoke_response(JsonObject *response, gpointer data) {
   g_free(p);
 }
 
+// Bridge messages over this size or nested deeper are refused, so a page
+// cannot send the controller a frame over the protocol's 16 MB limit.
+#define MAX_BRIDGE_REQUEST (8u * 1024 * 1024)
+#define MAX_DEPTH 64
+
+static int json_depth(JsonNode *node, int limit) {
+  if (limit < 0)
+    return 1;
+  int deepest = 0;
+  if (JSON_NODE_HOLDS_OBJECT(node)) {
+    GList *members = json_object_get_values(json_node_get_object(node));
+    for (GList *l = members; l && deepest <= limit; l = l->next)
+      deepest = MAX(deepest, json_depth(l->data, limit - 1));
+    g_list_free(members);
+    return deepest + 1;
+  }
+  if (JSON_NODE_HOLDS_ARRAY(node)) {
+    JsonArray *a = json_node_get_array(node);
+    for (guint i = 0; i < json_array_get_length(a) && deepest <= limit; i++)
+      deepest = MAX(deepest, json_depth(json_array_get_element(a, i), limit - 1));
+    return deepest + 1;
+  }
+  return 0;
+}
+
 static gboolean on_script_message(WebKitUserContentManager *manager,
                                   JSCValue *value,
                                   WebKitScriptMessageReply *reply,
@@ -264,9 +299,16 @@ static gboolean on_script_message(WebKitUserContentManager *manager,
     return TRUE;
   }
   char *text = jsc_value_to_string(value);
+  if (strlen(text) > MAX_BRIDGE_REQUEST) {
+    g_free(text);
+    webkit_script_message_reply_return_error_message(reply, "request too large");
+    return TRUE;
+  }
   JsonNode *root = parse_json(text);
   g_free(text);
-  JsonObject *message = JSON_NODE_HOLDS_OBJECT(root) ? json_node_get_object(root) : NULL;
+  JsonObject *message = root && JSON_NODE_HOLDS_OBJECT(root) && json_depth(root, MAX_DEPTH) <= MAX_DEPTH
+                            ? json_node_get_object(root)
+                            : NULL;
   if (!message ||
       g_strcmp0(json_object_get_string_member_with_default(message, "token", ""), bridge_token)) {
     webkit_script_message_reply_return_error_message(reply, message ? "denied" : "bad request");

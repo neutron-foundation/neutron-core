@@ -5,7 +5,8 @@
 // proves a message came from this closure in the main frame, not from a
 // subframe that can also reach the message handler.
 (function (id, token, allowed) {
-  if (!allowed.includes(location.protocol + '//' + location.host)) return;
+  // A sandboxed document keeps its URL but has an opaque origin.
+  if (self.origin === 'null' || !allowed.includes(location.protocol + '//' + location.host)) return;
   const handlers = window.webkit && window.webkit.messageHandlers;
   const handler = handlers && handlers.neutron;
   if (!handler) return;

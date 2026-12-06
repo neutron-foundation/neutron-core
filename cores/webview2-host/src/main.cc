@@ -1250,6 +1250,24 @@ bool HandleTestResult(const json& message) {
   return true;
 }
 
+// Bridge messages over this size or nested deeper are refused, so a page
+// cannot send the controller a frame over the protocol's 16 MB limit.
+constexpr size_t kMaxBridgeRequest = 8u * 1024 * 1024;
+constexpr int kMaxDepth = 64;
+
+// Nesting depth of a JSON value, counting up to limit + 1.
+int Depth(const json& v, int limit) {
+  if (limit < 0 || !v.is_structured())
+    return v.is_structured() ? 1 : 0;
+  int deepest = 0;
+  for (const json& child : v) {
+    deepest = std::max(deepest, Depth(child, limit - 1));
+    if (deepest > limit)
+      break;
+  }
+  return deepest + 1;
+}
+
 void OnWebMessage(int64_t window_id, ICoreWebView2WebMessageReceivedEventArgs* args) {
   Window* w = WindowFor(window_id);
   LPWSTR raw = nullptr;
@@ -1271,6 +1289,14 @@ void OnWebMessage(int64_t window_id, ICoreWebView2WebMessageReceivedEventArgs* a
   std::string type = StringAt(message, "type");
   if (type != "invoke" && type != "send")
     return;
+  const char* refused = Dump(message).size() > kMaxBridgeRequest ? "request too large"
+                        : Depth(message, kMaxDepth) > kMaxDepth   ? "bad request"
+                                                                  : nullptr;
+  if (refused) {
+    if (type == "invoke")
+      PostToBridge(w, {{"type", "reply"}, {"id", ValueAt(message, "id")}, {"error", refused}});
+    return;
+  }
   json params = {{"windowId", window_id},
                  {"channel", StringAt(message, "channel")},
                  {"payload", ValueAt(message, "payload")},
@@ -1318,12 +1344,22 @@ void SetUpWebView(Window* w, const std::wstring& url, bool show) {
   EventRegistrationToken token;
   webview->add_WebResourceRequested(
       Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-          [](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+          [id](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
             ComPtr<ICoreWebView2WebResourceRequest> request;
             args->get_Request(&request);
             LPWSTR uri = nullptr;
             request->get_Uri(&uri);
-            args->put_Response(ServeContent(TakeString(uri)).Get());
+            std::string url = TakeString(uri);
+            // Serve navigations, and the particle's own pages: not the
+            // scripts, fetches, and other subresources of another page in
+            // the view. A foreign page may still frame particle://app, but
+            // the frame gets no bridge.
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+            args->get_ResourceContext(&context);
+            Window* win = WindowFor(id);
+            bool own = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT ||
+                       (win && OriginOf(CurrentUrl(win)) == kParticleOrigin);
+            args->put_Response((own ? ServeContent(url) : NotFound()).Get());
             return S_OK;
           })
           .Get(),

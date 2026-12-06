@@ -14,6 +14,7 @@ export function startHost(exe, args, { debugPort } = {}) {
 	const exited = new Promise((r) => child.on('exit', (code, signal) => r({ code, signal })))
 
 	let buffer = Buffer.alloc(0)
+	let largestFrame = 0
 	const waiters = []
 	const messages = []
 	let nextId = 1
@@ -33,6 +34,7 @@ export function startHost(exe, args, { debugPort } = {}) {
 		while (buffer.length >= 4) {
 			const n = buffer.readUInt32LE(0)
 			if (buffer.length < 4 + n) break
+			largestFrame = Math.max(largestFrame, n)
 			const msg = JSON.parse(buffer.subarray(4, 4 + n).toString())
 			buffer = buffer.subarray(4 + n)
 			handle(msg)
@@ -133,6 +135,8 @@ export function startHost(exe, args, { debugPort } = {}) {
 		invokeHandlers,
 		stderr: () => stderr,
 		caps: () => caps,
+		// The largest frame the host has sent, in bytes.
+		largestFrame: () => largestFrame,
 		driver,
 		hello,
 		request,

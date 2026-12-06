@@ -5,7 +5,8 @@
 // JSON literals.
 (function (id, token, allowed) {
   if (window !== window.top) return;
-  if (!allowed.includes(location.protocol + '//' + location.host)) return;
+  // A sandboxed document keeps its URL but has an opaque origin.
+  if (self.origin === 'null' || !allowed.includes(location.protocol + '//' + location.host)) return;
   const wv = window.chrome && window.chrome.webview;
   if (!wv) return;
   const post = wv.postMessage.bind(wv);

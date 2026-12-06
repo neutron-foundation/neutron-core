@@ -58,6 +58,7 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
   Settings renderer_settings_;
   bool renderer_test_hooks_ = false;
   CefRefPtr<CefMessageRouterRendererSide> renderer_router_;
+  CefRefPtr<CefMessageRouterRendererSide> renderer_test_router_;
   IMPLEMENT_REFCOUNTING(App);
 };
 

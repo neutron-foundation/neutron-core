@@ -73,6 +73,14 @@ func formatOrigin(scheme: String, host: String, port: Int?) -> String? {
   return port.map { "\(scheme)://\(host):\($0)" } ?? "\(scheme)://\(host)"
 }
 
+// Nesting depth of a parsed JSON value, counting up to limit + 1.
+func jsonDepth(_ value: Any, limit: Int) -> Int {
+  if limit < 0 { return 1 }
+  if let d = value as? [String: Any] { return 1 + (d.values.map { jsonDepth($0, limit: limit - 1) }.max() ?? 0) }
+  if let a = value as? [Any] { return 1 + (a.map { jsonDepth($0, limit: limit - 1) }.max() ?? 0) }
+  return 0
+}
+
 // Origin of a URL as "scheme://host[:port]", or nil when it has none.
 func originOf(_ url: URL?) -> String? {
   guard let url, let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -263,7 +271,10 @@ final class ContentSchemeHandler: NSObject, WKURLSchemeHandler {
 
   func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
     guard let url = task.request.url else { return }
-    let (status, data, mime) = load(url)
+    // Serve only the particle's own pages, not the scripts, frames, and
+    // fetches of another page in the view.
+    let own = originOf(task.request.mainDocumentURL ?? webView.url) == particleOrigin
+    let (status, data, mime) = own ? load(url) : (404, Data("Not found".utf8), "text/plain")
     let response = HTTPURLResponse(
       url: url, statusCode: status, httpVersion: "HTTP/1.1",
       headerFields: ["Content-Type": mime, "Content-Length": String(data.count)])!
@@ -625,8 +636,13 @@ final class WindowEntry: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
     // origin, and the bridge's token.
     let origin = originOf(message.frameInfo.securityOrigin)
     guard message.frameInfo.isMainFrame, host.settings.allows(origin: origin),
-      let text = message.body as? String,
-      let request = parseJSON(text) as? [String: Any],
+      let text = message.body as? String
+    else { return replyHandler(nil, "denied") }
+    // Kept well under the protocol's 16 MB frame limit.
+    if text.utf8.count > 8 * 1024 * 1024 { return replyHandler(nil, "request too large") }
+    guard let request = parseJSON(text) as? [String: Any], jsonDepth(request, limit: 64) <= 64
+    else { return replyHandler(nil, "bad request") }
+    guard
       request["token"] as? String == host.bridgeToken
     else { return replyHandler(nil, "denied") }
     let type = request["type"] as? String

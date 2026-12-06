@@ -154,6 +154,8 @@ class ContentSchemeFactory : public CefSchemeHandlerFactory {
 class Client;
 CefRefPtr<Client> g_client;
 CefRefPtr<CefMessageRouterBrowserSide> g_router;
+// Carries test.evaluate results, only with --neutron-test-hooks.
+CefRefPtr<CefMessageRouterBrowserSide> g_test_router;
 
 struct WindowEntry {
   CefRefPtr<CefBrowserView> view;
@@ -205,9 +207,9 @@ std::map<int64_t, Subscription> g_subscriptions;
 std::map<std::string, int> g_evaluations;
 
 // Runs a test.evaluate script in the main frame; the page reports the result
-// through the query function, which every frame has, as a "test.result".
+// through neutronTestQuery, which only main frames get with test hooks.
 constexpr char kEvaluateScript[] = R"JS((function (nonce, script) {
-  const report = (msg) => window.neutronQuery({
+  const report = (msg) => window.neutronTestQuery({
     request: JSON.stringify(Object.assign({ type: 'test.result', nonce }, msg)),
     persistent: false, onSuccess: () => {}, onFailure: () => {},
   });
@@ -250,10 +252,6 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
                const CefString& request,
                bool persistent,
                CefRefPtr<Callback> callback) override {
-    if (HandleTestResult(frame, request)) {
-      callback->Success("");
-      return true;
-    }
     // The origin check is the security boundary: the query function exists
     // in every frame, so pages that never got window.neutron can still call it.
     // Every ancestor must be allowed too, so a foreign page cannot frame
@@ -320,6 +318,24 @@ class BridgeHandler : public CefMessageRouterBrowserSide::Handler {
 };
 BridgeHandler g_bridge_handler;
 
+// Answers test.evaluate results from main frames and refuses anything else.
+class TestHandler : public CefMessageRouterBrowserSide::Handler {
+ public:
+  bool OnQuery(CefRefPtr<CefBrowser>,
+               CefRefPtr<CefFrame> frame,
+               int64_t,
+               const CefString& request,
+               bool,
+               CefRefPtr<Callback> callback) override {
+    if (HandleTestResult(frame, request))
+      callback->Success("");
+    else
+      callback->Failure(403, "denied");
+    return true;
+  }
+};
+TestHandler g_test_handler;
+
 class Client : public CefClient,
                public CefJSDialogHandler,
                public CefLifeSpanHandler,
@@ -347,6 +363,8 @@ class Client : public CefClient,
                                 CefRefPtr<CefFrame> frame,
                                 CefProcessId source,
                                 CefRefPtr<CefProcessMessage> message) override {
+    if (g_test_router && g_test_router->OnProcessMessageReceived(browser, frame, source, message))
+      return true;
     return g_router->OnProcessMessageReceived(browser, frame, source, message);
   }
 
@@ -370,6 +388,8 @@ class Client : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser>) override { ++g_open_browsers; }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     g_router->OnBeforeClose(browser);
+    if (g_test_router)
+      g_test_router->OnBeforeClose(browser);
     for (auto it = g_subscriptions.begin(); it != g_subscriptions.end();)
       it = it->second.browser_id == browser->GetIdentifier() ? g_subscriptions.erase(it)
                                                              : std::next(it);
@@ -395,12 +415,16 @@ class Client : public CefClient,
                    CefRefPtr<CefFrame> frame,
                    TransitionType) override {
     g_router->OnBeforeBrowse(browser, frame);
+    if (g_test_router)
+      g_test_router->OnBeforeBrowse(browser, frame);
   }
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                  TerminationStatus,
                                  int,
                                  const CefString&) override {
     g_router->OnRenderProcessTerminated(browser);
+    if (g_test_router)
+      g_test_router->OnRenderProcessTerminated(browser);
   }
 
  private:
@@ -1454,6 +1478,14 @@ CefMessageRouterConfig RouterConfig() {
   return config;
 }
 
+// test.evaluate results, only with --neutron-test-hooks.
+CefMessageRouterConfig TestRouterConfig() {
+  CefMessageRouterConfig config;
+  config.js_query_function = "neutronTestQuery";
+  config.js_cancel_function = "neutronTestQueryCancel";
+  return config;
+}
+
 void App::OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) {
   registrar->AddCustomScheme("particle", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
                                              CEF_SCHEME_OPTION_DISPLAY_ISOLATED |
@@ -1473,6 +1505,10 @@ void App::OnContextInitialized() {
   g_client = new Client;
   g_router = CefMessageRouterBrowserSide::Create(RouterConfig());
   g_router->AddHandler(&g_bridge_handler, false);
+  if (g_test_hooks) {
+    g_test_router = CefMessageRouterBrowserSide::Create(TestRouterConfig());
+    g_test_router->AddHandler(&g_test_handler, false);
+  }
 
   Channel::Get()->Start(HandleRequest, [] { Quit(); });
 
@@ -1505,6 +1541,8 @@ void App::OnWebKitInitialized() {
   renderer_settings_ = Settings::FromCommandLine(CefCommandLine::GetGlobalCommandLine());
   renderer_test_hooks_ = CefCommandLine::GetGlobalCommandLine()->HasSwitch("neutron-test-hooks");
   renderer_router_ = CefMessageRouterRendererSide::Create(RouterConfig());
+  if (renderer_test_hooks_)
+    renderer_test_router_ = CefMessageRouterRendererSide::Create(TestRouterConfig());
 }
 
 void App::OnContextCreated(CefRefPtr<CefBrowser> browser,
@@ -1516,12 +1554,14 @@ void App::OnContextCreated(CefRefPtr<CefBrowser> browser,
   CefRefPtr<CefV8Value> origin = context->GetGlobal()->GetValue("origin");
   if (allowed && (!origin || !origin->IsString() || origin->GetStringValue() == "null"))
     allowed = false;
-  // Test hooks report results through the query function from any main
-  // frame; the browser side still denies bridge calls from those frames.
-  if (allowed || (renderer_test_hooks_ && frame->IsMain()))
-    renderer_router_->OnContextCreated(browser, frame, context);
+  // Test hooks report results through their own query function in every
+  // main frame, which carries nothing but test results, so it gives a
+  // sandboxed document on an allowed URL no way to the bridge.
+  if (renderer_test_hooks_ && frame->IsMain())
+    renderer_test_router_->OnContextCreated(browser, frame, context);
   if (!allowed)
     return;
+  renderer_router_->OnContextCreated(browser, frame, context);
   std::string script = kBridgeScript;
   script.replace(script.find("%ID%"), 4, JSONString(renderer_settings_.particle));
   CefRefPtr<CefV8Value> retval;
@@ -1535,12 +1575,16 @@ void App::OnContextReleased(CefRefPtr<CefBrowser> browser,
                             CefRefPtr<CefFrame> frame,
                             CefRefPtr<CefV8Context> context) {
   renderer_router_->OnContextReleased(browser, frame, context);
+  if (renderer_test_router_)
+    renderer_test_router_->OnContextReleased(browser, frame, context);
 }
 
 bool App::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
                                    CefRefPtr<CefFrame> frame,
                                    CefProcessId source,
                                    CefRefPtr<CefProcessMessage> message) {
+  if (renderer_test_router_ && renderer_test_router_->OnProcessMessageReceived(browser, frame, source, message))
+    return true;
   return renderer_router_->OnProcessMessageReceived(browser, frame, source, message);
 }
 
@@ -1565,6 +1609,7 @@ int RunBrowser(const CefMainArgs& main_args,
     return CefGetExitCode();
   CefRunMessageLoop();
   g_router = nullptr;
+  g_test_router = nullptr;
   g_client = nullptr;
   CefShutdown();
   return 0;

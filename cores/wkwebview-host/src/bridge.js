@@ -6,7 +6,8 @@
 // additionally proves a message came from this closure. Same code as
 // cores/webkitgtk-host/src/bridge.js apart from these comments.
 (function (id, token, allowed) {
-  if (!allowed.includes(location.protocol + '//' + location.host)) return;
+  // A sandboxed document keeps its URL but has an opaque origin.
+  if (self.origin === 'null' || !allowed.includes(location.protocol + '//' + location.host)) return;
   const handlers = window.webkit && window.webkit.messageHandlers;
   const handler = handlers && handlers.neutron;
   if (!handler) return;

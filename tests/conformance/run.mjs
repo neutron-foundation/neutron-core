@@ -5,7 +5,7 @@
 // reports the "test-hooks" capability, otherwise the DevTools endpoint when it
 // reports "devtools"; with neither they are skipped. Every other check uses
 // the protocol alone.
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -41,22 +41,38 @@ if (window.neutron) neutron.on('push', (p) => { received.push(p); neutron.send('
 </script>`,
 )
 
-// --- A foreign origin that must not get the bridge.
-const server = createServer((_, res) => res.end('<!doctype html><title>foreign</title>'))
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const foreign = `http://127.0.0.1:${server.address().port}/`
+writeFileSync(join(content, 'data.js'), `window.particleData = 'from the content directory'`)
+
+// --- A foreign origin that must not get the bridge, and an allowed one.
+const servers = []
+async function serve(routes) {
+	const server = createServer((req, res) => {
+		const page = routes[req.url] ?? routes['*']
+		res.setHeader('content-type', 'text/html')
+		for (const [name, value] of Object.entries(page.headers ?? {})) res.setHeader(name, value)
+		res.end(page.body)
+	})
+	await new Promise((r) => server.listen(0, '127.0.0.1', r))
+	servers.push(server)
+	return `http://127.0.0.1:${server.address().port}/`
+}
+const foreign = await serve({ '*': { body: '<!doctype html><title>foreign</title>' } })
+const allowed = await serve({
+	'*': { body: '<!doctype html><title>allowed</title>' },
+	// Served with an opaque origin, so it is not the allowed origin.
+	'/sandboxed': { body: '<!doctype html><title>sandboxed</title>', headers: { 'content-security-policy': 'sandbox allow-scripts' } },
+})
+const allowedOrigin = allowed.slice(0, -1)
+writeFileSync(
+	join(content, 'links.html'),
+	`<!doctype html><title>links</title><a href="${foreign}clicked" style="position: fixed; inset: 0">link</a>`,
+)
 
 const port = 9341
+const hostArgs = ['--neutron-particle=dev.neutron.conformance', `--neutron-profile=${join(work, 'profile')}`, '--neutron-name=Conformance']
 const host = startHost(
 	hostExe,
-	[
-		'--neutron-particle=dev.neutron.conformance',
-		`--neutron-profile=${join(work, 'profile')}`,
-		'--neutron-name=Conformance',
-		`--neutron-content=${content}`,
-		`--neutron-debug-port=${port}`,
-		...extra,
-	],
+	[...hostArgs, `--neutron-content=${content}`, `--neutron-allow-origin=${allowedOrigin}`, `--neutron-debug-port=${port}`, ...extra],
 	{ debugPort: port },
 )
 const { request, waitEvent, invokeHandlers, messages } = host
@@ -183,6 +199,55 @@ async function appMenuChecks(windowId) {
 	)
 }
 
+// Only window.create may open a window: not a modified click on a link,
+// which asks the engine for a new window, and not a second launch on the
+// same profile, which an engine allowing one instance per profile hands to
+// the first. Lists the host's pages through its DevTools endpoint.
+async function windowChecks(windowId) {
+	const pages = async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((t) => t.type === 'page')
+	// Pages the controller did not ask for. Closes them, so that one failure
+	// does not fail the next check too.
+	const known = new Set((await pages()).map((t) => t.id))
+	async function strayPages() {
+		const stray = (await pages()).filter((t) => !known.has(t.id))
+		for (const t of stray) await fetch(`http://127.0.0.1:${port}/json/close/${t.id}`).catch(() => {})
+		return stray.map((t) => t.url)
+	}
+	async function devtools(urlPrefix, commands) {
+		const t = (await pages()).find((t) => t.url.startsWith(urlPrefix))
+		if (!t) throw new Error(`no page at ${urlPrefix}`)
+		const ws = new WebSocket(t.webSocketDebuggerUrl)
+		await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)))
+		let id = 0
+		for (const [method, params] of commands) {
+			const reply = new Promise((r) => (ws.onmessage = (m) => r(JSON.parse(m.data))))
+			ws.send(JSON.stringify({ id: ++id, method, params }))
+			await reply
+		}
+		ws.close()
+	}
+
+	const links = 'particle://app/links.html'
+	await request('webview.navigate', { windowId, url: links })
+	await waitEvent((m) => m.event === 'webview.loaded' && m.params.url === links)
+	await sleep(500)
+	const click = { x: 100, y: 100, button: 'left', clickCount: 1, modifiers: 8 }
+	await devtools(links, [
+		['Input.dispatchMouseEvent', { type: 'mousePressed', ...click }],
+		['Input.dispatchMouseEvent', { type: 'mouseReleased', ...click }],
+	])
+	await sleep(1500)
+	const clicked = await strayPages()
+	report(clicked.length === 0, 'a modified click on a link opens no window of its own', clicked.join(', '))
+
+	const second = spawn(hostExe, [...hostArgs, ...extra, `${foreign}relaunch`], { stdio: 'ignore' })
+	await Promise.race([new Promise((r) => second.on('exit', r)), sleep(10000)])
+	second.kill('SIGKILL')
+	await sleep(1500)
+	const relaunched = await strayPages()
+	report(relaunched.length === 0, 'a second host on the same profile opens nothing in the first', relaunched.join(', '))
+}
+
 try {
 	const hello = await host.hello()
 	report(hello.params.protocol === 1 && typeof hello.params.engine === 'string', 'core.hello reports protocol 1 and an engine', `${hello.params.engine} ${hello.params.engineVersion}`)
@@ -217,6 +282,17 @@ try {
 		const ack = await waitEvent((m) => m.event === 'ipc.message' && m.params.channel === 'ack')
 		report(ack.params.payload?.n === 7, 'ipc.send reaches neutron.on listeners')
 
+		invokeHandlers.set('big', () => 'received')
+		const big = await evaluate(
+			app,
+			`Promise.race([neutron.invoke('big', 'A'.repeat(17 * 1024 * 1024)).then(() => 'resolved', () => 'rejected'), new Promise((r) => setTimeout(() => r('still pending'), 10000))])`,
+		)
+		report(
+			big.value === 'rejected' && host.largestFrame() <= 16 * 1024 * 1024,
+			'a payload over the frame limit is rejected, not sent',
+			`invoke ${big.value ?? big.error}, largest frame ${host.largestFrame()} bytes`,
+		)
+
 		const file = await evaluate(app, `fetch('/sub/data.json').then((r) => r.json())`)
 		report(file.value?.hello === 'world', 'particle://app serves files from the content directory')
 		const status = (path) => evaluate(app, `fetch(${JSON.stringify(path)}).then((r) => r.status + ':' + (r.status === 200 ? 'body' : ''), (e) => 'error')`)
@@ -239,6 +315,12 @@ try {
 			document.body.appendChild(f)
 			setTimeout(() => resolve('none'), 3000)
 		})`
+		// The page's own frame proves that frame.html reports, so 'none'
+		// below is not a pass by default. Whether it gets the bridge is up to
+		// the host (WebKit hosts give it to the top frame only); the sandboxed
+		// copy has an opaque origin, not particle://app, and must not.
+		const own = await evaluate(app, frameReport('/sub/frame.html'))
+		report(String(own.value).startsWith('frame:'), 'a frame of the particle page loads and reports', own.value)
 		const sandboxed = await evaluate(app, frameReport('/sub/frame.html', 'allow-scripts'))
 		report(sandboxed.value === 'frame:undefined:undefined', 'a sandboxed frame on particle://app gets no bridge', sandboxed.value)
 
@@ -266,6 +348,39 @@ try {
 			`fetch('particle://app/sub/data.json', { mode: 'no-cors' }).then((r) => r.type + ':' + r.status, () => 'blocked')`,
 		)
 		report(read.value === 'blocked' || String(read.value).startsWith('opaque'), 'a foreign page cannot read particle://app files', read.value)
+		const script = await evaluate(
+			foreign,
+			`new Promise((resolve) => {
+				const s = document.createElement('script')
+				s.src = 'particle://app/data.js'
+				s.onload = s.onerror = () => resolve(typeof window.particleData)
+				document.head.appendChild(s)
+				setTimeout(() => resolve(typeof window.particleData), 3000)
+			})`,
+		)
+		report(script.value === 'undefined', 'a foreign page cannot run particle://app scripts', script.value)
+
+		await request('webview.navigate', { windowId, url: allowed })
+		await waitEvent((m) => m.event === 'webview.loaded' && m.params.url.startsWith(allowed))
+		invokeHandlers.set('whoami', ({ origin }) => origin)
+		const who = await evaluate(allowed, `window.neutron ? neutron.invoke('whoami') : 'no window.neutron'`)
+		report(who.value === allowedOrigin, 'an allowed origin gets the bridge under its own origin', who.value)
+		const boxedUrl = `${allowed}sandboxed`
+		await request('webview.navigate', { windowId, url: boxedUrl })
+		await waitEvent((m) => m.event === 'webview.loaded' && m.params.url === boxedUrl)
+		const before = messages.filter((m) => m.params?.channel === 'steal').length
+		const boxed = await evaluate(boxedUrl, `typeof window.neutron`)
+		const boxedForged = await evaluate(boxedUrl, forgeScript)
+		await sleep(1000)
+		const boxedLeaked = messages.filter((m) => m.params?.channel === 'steal').length - before
+		report(
+			boxed.value === 'undefined' && !String(boxedForged.value).includes('allowed') && boxedLeaked === 0,
+			'a sandboxed document from an allowed origin gets no bridge',
+			`window.neutron: ${boxed.value ?? boxed.error}, forged call: ${boxedForged.value ?? boxedForged.error}; reached the controller: ${boxedLeaked}`,
+		)
+
+		if (host.caps().includes('devtools')) await windowChecks(windowId)
+		else report(null, 'modified clicks and relaunches open no windows', 'host has no devtools capability to list its pages')
 	} else {
 		report(null, 'page bridge, particle:// and origin checks', 'host has neither test-hooks nor devtools')
 	}
@@ -327,7 +442,7 @@ try {
 	console.log(host.stderr().slice(-3000))
 } finally {
 	host.child.kill('SIGKILL')
-	server.close()
+	for (const s of servers) s.close()
 	await sleep(500)
 	rmSync(work, { recursive: true, force: true, maxRetries: 5 })
 }
