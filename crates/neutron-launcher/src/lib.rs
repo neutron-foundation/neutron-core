@@ -6,6 +6,7 @@
 // Public for `neutron build`, which makes a particle's installable .app.
 pub mod mac_bundle;
 pub mod particle;
+pub mod progress;
 // Public only for tests/tray.rs, which needs the real main thread.
 #[doc(hidden)]
 pub mod tray;

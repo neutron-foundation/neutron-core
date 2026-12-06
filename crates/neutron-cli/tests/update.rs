@@ -225,4 +225,44 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
     let out = run(&env.key.public().to_hex());
     assert!(!text(&out).contains("release channel"), "{}", text(&out));
     assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+
+    // `neutron update` keeps it updated from the app's channel, without a
+    // channel of the user's: a patch goes in, and the core the app's
+    // channel revokes (its own) is rolled back and revoked.
+    let update = |url: Option<(&Path, &str)>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_neutron"));
+        cmd.arg("update").env("NEUTRON_CORES", env.dir.join("cores")).env("NEUTRON_DATA", env.dir.join("data")).env("NEUTRON_UPDATE_ALLOW_FILE", "1");
+        match url {
+            Some((dir, key)) => cmd.env("NEUTRON_UPDATE_URL", file_url(dir)).env("NEUTRON_UPDATE_KEYS", key),
+            None => cmd.env_remove("NEUTRON_UPDATE_URL"),
+        };
+        cmd.output().unwrap()
+    };
+    let mut revoked = env.core_release("156.0.1.1", false);
+    revoked["insecure"] = true.into();
+    env.publish(2, vec![revoked, env.core_release("156.0.2.1", false)]);
+    let out = update(None);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("install chromium-156.0.2.1"), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.2.1"]);
+    let list: Vec<String> = serde_json::from_slice(&fs::read(env.dir.join("cores/revoked.json")).unwrap()).unwrap();
+    assert_eq!(list, ["chromium-156.0.1.1"]);
+    let sources: Value = serde_json::from_slice(&fs::read(env.dir.join("cores/sources.json")).unwrap()).unwrap();
+    assert!(sources.get("chromium-156.0.2.1").is_some(), "{sources}");
+
+    // The user's own channel leaves the app's cores alone: it offers a
+    // newer patch of the same major, which is not installed beside them.
+    let official = env.dir.join("official");
+    fs::create_dir_all(&official).unwrap();
+    let key = SecretKey::generate();
+    let now = unix_now();
+    let mut patch = env.core_release("156.0.3.1", false);
+    patch["archives"][current_platform()]["url"] = file_url(&env.dir.join("server/chromium-156.0.3.1.tar.gz")).into();
+    let m = json!({ "format": 1, "channel": "stable", "serial": 1, "issued": now - 60, "expires": now + 86_400, "cores": [patch] });
+    let bytes = serde_json::to_vec(&m).unwrap();
+    fs::write(official.join("stable.json"), &bytes).unwrap();
+    fs::write(official.join("stable.json.sig"), sign_manifest(&bytes, &[&key])).unwrap();
+    let out = update(Some((&official, &key.public().to_hex())));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.installed(), ["chromium-156.0.2.1"]);
 }

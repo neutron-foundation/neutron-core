@@ -1,5 +1,6 @@
 //! `neutron update`: brings the core store up to date from a signed release
-//! channel (see docs/updates.md).
+//! channel, and the cores apps installed from their own channels from those
+//! (see docs/updates.md).
 //!
 //! There is no official release server or signing key yet, so the channel
 //! comes from the environment:
@@ -12,9 +13,10 @@
 //!   tests).
 
 use neutron_manager::Store;
+use neutron_manager::InstalledCore;
 use neutron_update::{
-    allow_file_urls, apply_action, channels_in_use, collect_garbage, current_platform, fetch_manifest, insecure_installed,
-    plan_core_updates, record_revocations, unix_now, Action, MachineId, PublicKey,
+    allow_file_urls, apply_action, channels_in_use, collect_garbage, core_source, current_platform, fetch_manifest, insecure_installed, install_core,
+    plan_core_updates, record_revocations, record_revocations_for, record_source, sources_in_use, unix_now, Action, MachineId, PackageSource, PublicKey,
 };
 use std::path::{Path, PathBuf};
 
@@ -62,9 +64,29 @@ impl Source {
     }
 }
 
-/// Runs one update pass. Returns 0 when everything succeeded and 1 when any
-/// step failed; every failure is printed and later steps still run.
+/// Runs one update pass: the channel in the environment, then every app's
+/// channel that installed a core (see bootstrap.rs). Returns 0 when
+/// everything succeeded and 1 when any step failed; every failure is
+/// printed and later steps still run.
 pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
+    let apps = !sources_in_use(&store.list()).is_empty();
+    let mut failed = false;
+    if std::env::var_os("NEUTRON_UPDATE_URL").is_some() || !apps {
+        failed |= update_from_env(store, data_dir, options)? != 0;
+    }
+    if apps {
+        failed |= update_app_channels(store, options.dry_run);
+    }
+    Ok(failed as i32)
+}
+
+/// The installed cores that no app's channel installed: the ones the
+/// user's channels manage.
+fn users_cores(store: &Store) -> Vec<InstalledCore> {
+    store.list().into_iter().filter(|c| core_source(c).is_none()).collect()
+}
+
+fn update_from_env(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, String> {
     let source = Source::from_env()?;
     if !neutron_manager::valid_engine(&options.channel) {
         return Err(format!("bad channel name {:?}", options.channel));
@@ -82,7 +104,7 @@ pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, 
     // from, so cores from a channel the user left are still updated and
     // revoked by it.
     let mut channels = vec![options.channel.clone()];
-    for c in channels_in_use(&store.list()) {
+    for c in channels_in_use(&users_cores(store)) {
         if !channels.contains(&c) {
             channels.push(c);
         }
@@ -111,11 +133,11 @@ pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, 
                 failed = true;
             }
         }
-        for bad in insecure_installed(&manifest, &store.list()) {
+        for bad in insecure_installed(&manifest, &users_cores(store)) {
             let advisory = bad.advisory.map(|a| format!(": {a}")).unwrap_or_default();
             println!("insecure {}-{}{advisory}", bad.core.info.engine, bad.core.info.version);
         }
-        for action in plan_core_updates(&manifest, &store.list(), platform, &machine) {
+        for action in plan_core_updates(&manifest, &users_cores(store), platform, &machine) {
             let label = match &action {
                 Action::Install(r) => format!("install {}-{}", r.engine, r.version),
                 Action::RollBack { remove, to } => format!("remove {}-{} (falls back to {to})", remove.info.engine, remove.info.version),
@@ -157,4 +179,81 @@ pub fn update(store: &Store, data_dir: &Path, options: &Options) -> Result<i32, 
         }
     }
     Ok(failed as i32)
+}
+
+/// Updates the cores apps installed from their own channels, each from the
+/// channel that installed it and into the per-user store. A channel's
+/// manifest plans, revokes, and rolls back only its own cores. Returns
+/// whether any step failed.
+fn update_app_channels(store: &Store, dry_run: bool) -> bool {
+    let Some(root) = neutron_manager::user_root() else {
+        eprintln!("neutron: no per-user core store; not updating apps' cores");
+        return true;
+    };
+    allow_file_urls(std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1"));
+    let state = root.join(".neutron-update");
+    let machine = match std::fs::create_dir_all(&state).and_then(|()| MachineId::load_or_create(&state.join("machine-id"))) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("neutron: {}: {e}", state.display());
+            return true;
+        }
+    };
+    let platform = current_platform();
+    let mut failed = false;
+    for source in sources_in_use(&store.list()) {
+        let label = format!("app channel {} at {}", source.channel, source.url);
+        let keys: Result<Vec<PublicKey>, _> = source.keys.iter().map(|k| PublicKey::from_hex(k)).collect();
+        let (Ok(keys), true) = (keys, neutron_manager::valid_engine(&source.channel)) else {
+            eprintln!("neutron: skipping {label}: bad keys or channel name in {}", neutron_update::SOURCES_FILE);
+            failed = true;
+            continue;
+        };
+        let manifest = match fetch_manifest(&source.manifest_url(), &keys, &source.channel, unix_now(), &state.join(source.state_name())) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("neutron: {label}: {e}");
+                failed = true;
+                continue;
+            }
+        };
+        println!("{label}: serial {}", manifest.serial);
+        let own = |source: &PackageSource| -> Vec<InstalledCore> { store.list().into_iter().filter(|c| core_source(c).as_ref() == Some(source)).collect() };
+        let cores = own(&source);
+        for bad in insecure_installed(&manifest, &cores) {
+            let advisory = bad.advisory.map(|a| format!(": {a}")).unwrap_or_default();
+            println!("insecure {}-{}{advisory}", bad.core.info.engine, bad.core.info.version);
+        }
+        if !dry_run {
+            if let Err(e) = record_revocations_for(&root, &manifest, &cores) {
+                eprintln!("neutron: recording revocations: {e}");
+                failed = true;
+            }
+        }
+        for action in plan_core_updates(&manifest, &cores, platform, &machine) {
+            let what = match &action {
+                Action::Install(r) => format!("install {}-{}", r.engine, r.version),
+                Action::RollBack { remove, to } => format!("remove {}-{} (falls back to {to})", remove.info.engine, remove.info.version),
+            };
+            if dry_run {
+                println!("would {what}");
+                continue;
+            }
+            let work = state.join("work");
+            let done = match &action {
+                // Installed for this channel, not a channel the user chose.
+                Action::Install(r) => install_core(store, &root, r, None, platform, &work)
+                    .and_then(|_| Ok(record_source(&root, &format!("{}-{}", r.engine, r.version), &source)?)),
+                Action::RollBack { .. } => apply_action(store, &root, &action, &source.channel, platform, &work),
+            };
+            match done {
+                Ok(()) => println!("{what}"),
+                Err(e) => {
+                    eprintln!("neutron: {what}: {e}");
+                    failed = true;
+                }
+            }
+        }
+    }
+    failed
 }

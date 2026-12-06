@@ -257,9 +257,23 @@ pub fn channels_in_use(installed: &[InstalledCore]) -> Vec<String> {
 /// accepted manifest, for each store root the updater manages. Entries are
 /// never dropped: a release once revoked stays revoked.
 pub fn record_revocations(root: &Path, manifest: &Manifest) -> io::Result<()> {
+    add_revocations(root, manifest, |_| true)
+}
+
+/// [`record_revocations`] for a package channel ([`crate::PackageSource`]),
+/// which may revoke only the cores it installed: `cores`.
+pub fn record_revocations_for(root: &Path, manifest: &Manifest, cores: &[InstalledCore]) -> io::Result<()> {
+    let names: Vec<String> = cores.iter().map(|c| InstalledCore::dir_name(&c.info)).collect();
+    if !manifest.cores.iter().any(|r| r.insecure && names.contains(&r.label())) {
+        return Ok(());
+    }
+    add_revocations(root, manifest, |label| names.iter().any(|n| n == label))
+}
+
+fn add_revocations(root: &Path, manifest: &Manifest, allowed: impl Fn(&str) -> bool) -> io::Result<()> {
     let mut list = neutron_manager::revoked(root);
     let before = list.len();
-    for r in manifest.cores.iter().filter(|r| r.insecure) {
+    for r in manifest.cores.iter().filter(|r| r.insecure && allowed(&r.label())) {
         let name = r.label();
         if !list.contains(&name) {
             list.push(name);

@@ -116,7 +116,7 @@ jobs:
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Neutron CI' -CertStoreLocation Cert:\CurrentUser\My -TextExtension @('2.5.29.19={text}')
           Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\ci.cer" | Out-Null
           Import-Certificate -FilePath "$env:RUNNER_TEMP\ci.cer" -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
-          target\release\neutron.exe build examples/hello --format msix --out dist --sign 'CN=Neutron CI'
+          target\release\neutron.exe build examples/hello --format msix --out dist --sign 'CN=Neutron CI' --update-url https://releases.invalid/neutron --update-key fd14655fe31e400e470898afb720538e72c404bd460136767fa7e2c2e12d4c52
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Add-AppxPackage dist\Hello-0.1.0.msix
           $pkg = Get-AppxPackage dev.neutron.examples.hello
@@ -125,8 +125,53 @@ jobs:
           if ($pkg.Publisher -ne 'CN=Neutron CI' -or $pkg.Version -ne '0.1.0.0') { throw 'wrong identity' }
           if (-not (Test-Path "$($pkg.InstallLocation)\Hello.exe")) { throw 'no Hello.exe' }
           if (-not (Test-Path "$($pkg.InstallLocation)\particle\particle.json")) { throw 'no particle' }
+          # Started as the user starts it, with no cores, the app sets up the
+          # per-user core store before it tries its (unreachable) channel.
+          # That must be the real one every app shares, not a copy private
+          # to this package (bootstrap.rs, appx_manifest in build.rs).
+          $shared = "$env:LOCALAPPDATA\Neutron\cores\.neutron-update\machine-id"
+          $private = "$env:LOCALAPPDATA\Packages\$($pkg.PackageFamilyName)\LocalCache\Local\Neutron"
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Neutron" -ErrorAction SilentlyContinue
+          Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!App"
+          for ($i = 0; $i -lt 60 -and -not (Test-Path $shared); $i++) { Start-Sleep 1 }
+          Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Neutron" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          if (-not (Test-Path $shared)) { throw "the packaged app did not write $shared" }
+          if (Test-Path $private) { throw "the packaged app wrote to its private copy $private" }
+          Get-Process Hello -ErrorAction SilentlyContinue | Stop-Process -Force
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Neutron"
           Remove-AppxPackage $pkg.PackageFullName
           if (Get-AppxPackage dev.neutron.examples.hello) { throw 'not removed' }
+      - name: Progress window
+        if: runner.os != 'Linux'
+        run: |
+          set -x
+          cargo build -q --release -p neutron-launcher --example progress
+          mkdir -p shots
+          out="$RUNNER_TEMP/progress.out"
+          case "$RUNNER_OS" in
+          macOS)
+            target/release/examples/progress 8 > "$out" & pid=$!
+            sleep 4
+            screencapture -x shots/macos-progress.png
+            wait $pid
+            grep -qx done "$out"
+            ;;
+          Windows)
+            target/release/examples/progress.exe 30 > "$out" & pid=$!
+            sleep 4
+            input() { powershell -NoProfile -ExecutionPolicy Bypass -File tests/e2e/win-input.ps1 "$@"; }
+            input shot "$(cygpath -w "$PWD/shots/windows-progress.png")"
+            # Closing the window cancels the work.
+            input close NeutronProgress "Setting up Hello"
+            if wait $pid; then exit 1; fi
+            grep -qx cancelled "$out"
+            ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os != 'Linux'
+        with:
+          name: progress-${{ runner.os }}
+          path: shots/
 
   linux-chromium:
     runs-on: ubuntu-24.04

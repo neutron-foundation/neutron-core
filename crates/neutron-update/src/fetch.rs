@@ -102,6 +102,12 @@ fn private_work_dir(work_dir: &Path) -> Result<tempfile::TempDir> {
 /// Read the result through its handle ([`NamedTempFile::as_file`]), not by
 /// path, so what is read is what was verified.
 pub fn download_verified(archive: &Archive, work_dir: &Path) -> Result<NamedTempFile> {
+    download_verified_with(archive, work_dir, &mut |_, _| true)
+}
+
+/// [`download_verified`], calling `progress(downloaded, total)` after each
+/// chunk; when it returns false, stops with [`Error::Cancelled`].
+pub fn download_verified_with(archive: &Archive, work_dir: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<NamedTempFile> {
     fs::create_dir_all(work_dir)?;
     let mut file = tempfile::Builder::new().prefix(".neutron-download-").tempfile_in(work_dir)?;
     // Read at most one byte past the expected size, so an endless or
@@ -118,6 +124,9 @@ pub fn download_verified(archive: &Archive, work_dir: &Path) -> Result<NamedTemp
         total += n as u64;
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n])?;
+        if !progress(total.min(archive.size), archive.size) {
+            return Err(Error::Cancelled);
+        }
     }
     if total != archive.size {
         // `total` is at most size + 1 here; report it as "more than".
@@ -279,6 +288,20 @@ fn set_file_mode(_file: &fs::File, _executable: bool) -> io::Result<()> {
 /// Temporary files go in a fresh directory under `work_dir` that is removed
 /// on every path.
 pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, channel: Option<&str>, platform: &str, work_dir: &Path) -> Result<InstalledCore> {
+    install_core_with(store, root, release, channel, platform, work_dir, &mut |_, _| true)
+}
+
+/// [`install_core`], calling `progress(downloaded, total)` as the archive
+/// downloads; when it returns false, stops with [`Error::Cancelled`].
+pub fn install_core_with(
+    store: &Store,
+    root: &Path,
+    release: &CoreRelease,
+    channel: Option<&str>,
+    platform: &str,
+    work_dir: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<InstalledCore> {
     if release.insecure {
         return Err(Error::Insecure { release: release.label(), advisory: release.advisory.clone() });
     }
@@ -287,7 +310,7 @@ pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, channel: 
         .get(platform)
         .ok_or_else(|| Error::NoArchive { release: release.label(), platform: platform.into() })?;
     let work = private_work_dir(work_dir)?;
-    let file = download_verified(archive, work.path())?;
+    let file = download_verified_with(archive, work.path(), progress)?;
     let extracted = work.path().join("core");
     extract_file(file.as_file(), &extracted)?;
     drop(file);
@@ -303,6 +326,8 @@ pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, channel: 
     let installed = store.install_dir(&extracted, root)?;
     if let Some(channel) = channel {
         crate::policy::record_channel(root, &release.label(), channel)?;
+        // A channel the user chose installed it, not a package's.
+        crate::sources::forget_source(root, &release.label())?;
     }
     Ok(installed)
 }
