@@ -169,6 +169,9 @@ async function appMenuChecks(windowId) {
 	report(wrap?.params.checked === false && after?.[1].submenu[4].checked === false, 'choosing a checkbox flips it and reports the new state', JSON.stringify(wrap?.params))
 	await click([1, 2])
 	report((await clicked('off')) === null, 'a disabled item sends nothing')
+	// The hidden item is in the menu, not shown, and still chosen by its key.
+	await click([1, 6])
+	report((await clicked('secret')) !== null, 'a hidden item can still be chosen', 'test.clickAppMenu [1, 6]')
 
 	report((await setMenu([])).result !== undefined, 'an empty application menu is accepted')
 	const empty = shape((await read()) ?? [])

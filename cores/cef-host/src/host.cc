@@ -686,7 +686,8 @@ bool ParseAccelerator(std::string text, Accel& out, bool& out_has_key) {
     out.key = aliases.count(key) ? aliases.at(key) : key;
     return true;
   }
-  if (key.size() >= 2 && key[0] == 'f' && key.find_first_not_of("0123456789", 1) == std::string::npos) {
+  if (key.size() >= 2 && key.size() <= 3 && key[0] == 'f' &&
+      key.find_first_not_of("0123456789", 1) == std::string::npos) {
     int n = std::stoi(key.substr(1));
     if (n < 1 || n > 24)
       return false;
@@ -959,15 +960,21 @@ bool RunAppCommand(int window_id, int command) {
   return true;
 }
 
+// Counts application menus; a dropdown opened before the menu was replaced
+// numbers its items for the old one and chooses nothing.
+int g_app_generation = 0;
+
 class AppMenuDelegate : public CefMenuModelDelegate {
  public:
-  explicit AppMenuDelegate(int window_id) : window_id_(window_id) {}
+  explicit AppMenuDelegate(int window_id) : window_id_(window_id), generation_(g_app_generation) {}
   void ExecuteCommand(CefRefPtr<CefMenuModel>, int command, cef_event_flags_t) override {
-    RunAppCommand(window_id_, command);
+    if (generation_ == g_app_generation)
+      RunAppCommand(window_id_, command);
   }
 
  private:
   int window_id_;
+  int generation_;
   IMPLEMENT_REFCOUNTING(AppMenuDelegate);
 };
 
@@ -1060,6 +1067,7 @@ bool SetApplicationMenu(CefRefPtr<CefListValue> list, std::string& error) {
   }
   g_app_menu = std::move(menu);
   g_app_commands.clear();
+  ++g_app_generation;
   NumberCommands(g_app_menu);
   for (auto& [id, entry] : g_windows)
     AttachMenuBar(id);

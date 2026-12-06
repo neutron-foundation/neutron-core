@@ -73,7 +73,8 @@ try {
 	const pressed = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.N))
 	report(pressed?.id === 'new' && pressed.windowId === windowId, 'pressing Ctrl+Shift+N chooses New Chat', JSON.stringify(pressed))
 	const seen = await evaluate(`keys.join(' ')`)
-	report(!/ctrl\+shift\+n/.test(seen ?? ''), 'the page does not also get the accelerator', `page saw: ${seen}`)
+	// The page saw the modifiers go down, so the keys did reach it, but not the N.
+	report(/ctrl\+shift\+shift/.test(seen ?? '') && !/ctrl\+shift\+n/.test(seen ?? ''), 'the page does not also get the accelerator', `page saw: ${seen}`)
 
 	const hidden = await clickAfter(() => keys(VK.CTRL, VK.SHIFT, VK.K))
 	report(hidden?.id === 'secret', "a hidden item's accelerator still chooses it", JSON.stringify(hidden))

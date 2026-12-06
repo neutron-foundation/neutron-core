@@ -484,7 +484,13 @@ void OnWindowDestroyed(HWND hwnd) {
 // accelerators itself, from its message loop and, while the page has focus,
 // from WebView2's AcceleratorKeyPressed.
 
+// Each application menu numbers its commands from its own base, so a choice
+// from a menu that has since been replaced (a dropdown left open, a queued
+// WM_COMMAND) matches nothing. WM_COMMAND carries 16 bits; 200 bases of 300
+// commands (a menu has at most 256 items) stay below that.
 constexpr UINT kFirstCommand = 1000;
+constexpr UINT kCommandSpan = 300;
+UINT g_command_base = kFirstCommand;
 
 struct Accel {
   UINT vk = 0;
@@ -505,7 +511,7 @@ struct AppItem {
 };
 
 std::vector<AppItem> g_app_menu;
-std::vector<AppItem*> g_app_commands;  // command - kFirstCommand -> item
+std::vector<AppItem*> g_app_commands;  // command - g_command_base -> item
 std::vector<AppItem*> g_bound;         // items whose accelerator this host binds
 
 // Fills |out| from an accelerator such as "CmdOrCtrl+Shift+N" (see
@@ -742,7 +748,7 @@ void NumberCommands(std::vector<AppItem>& items) {
   for (AppItem& item : items) {
     if (item.kind == AppItem::kSeparator)
       continue;
-    item.command = kFirstCommand + static_cast<UINT>(g_app_commands.size());
+    item.command = g_command_base + static_cast<UINT>(g_app_commands.size());
     g_app_commands.push_back(&item);
     NumberCommands(item.items);
   }
@@ -836,6 +842,9 @@ bool SetApplicationMenu(const json& list, std::string& error) {
   }
   g_app_menu = std::move(menu);
   g_app_commands.clear();
+  // Closes a dropdown of the old menu, then numbers the new one apart from it.
+  EndMenu();
+  g_command_base = kFirstCommand + (g_command_base - kFirstCommand + kCommandSpan) % (200 * kCommandSpan);
   g_bound.clear();
   NumberCommands(g_app_menu);
   BindAccelerators(g_app_menu);
@@ -958,8 +967,8 @@ void RunRole(int64_t window_id, const std::string& role) {
 }
 
 void RunAppCommand(int64_t window_id, UINT command) {
-  size_t i = command - kFirstCommand;
-  if (command < kFirstCommand || i >= g_app_commands.size())
+  size_t i = command - g_command_base;
+  if (command < g_command_base || i >= g_app_commands.size())
     return;
   AppItem* item = g_app_commands[i];
   if (!item->enabled || item->kind == AppItem::kSubmenu || item->kind == AppItem::kSeparator)

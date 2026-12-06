@@ -35,11 +35,15 @@ function Find-Particle([string]$title) {
 switch ($Command) {
   'focus' {
     $h = Find-Particle $Arg1
-    [NeutronInput]::ShowWindow($h, 9) | Out-Null
-    # Windows lets a process take the foreground right after a key press.
-    [NeutronInput]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    [NeutronInput]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-    [NeutronInput]::SetForegroundWindow($h) | Out-Null
+    if ([NeutronInput]::GetForegroundWindow() -ne $h) {
+      [NeutronInput]::ShowWindow($h, 9) | Out-Null
+      # Windows lets a process take the foreground right after a key press.
+      # Not when the window is already in front: an Alt tap there opens its
+      # menu bar, which then takes the next keys.
+      [NeutronInput]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+      [NeutronInput]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+      [NeutronInput]::SetForegroundWindow($h) | Out-Null
+    }
     Start-Sleep -Milliseconds 300
     if ([NeutronInput]::GetForegroundWindow() -ne $h) { throw 'the window did not come to the front' }
     'focused'
