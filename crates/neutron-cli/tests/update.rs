@@ -184,7 +184,7 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
         let channel = json!({ "url": file_url(&env.dir.join("server")), "keys": [key], "channel": "stable" });
         fs::write(particle.join(".neutron-channel.json"), channel.to_string()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_neutron"))
-            .args(["run", particle.to_str().unwrap()])
+            .args(["run", particle.to_str().unwrap(), "--install-cores"])
             .env("NEUTRON_CORES", env.dir.join("cores"))
             .env("NEUTRON_DATA", env.dir.join("data"))
             .env_remove("NEUTRON_UPDATE_URL")
@@ -202,6 +202,23 @@ fn run_installs_a_missing_core_from_the_particle_channel() {
     let out = run(&env.key.public().to_hex());
     assert!(text(&out).contains("needs chromium 156.0.1.1"), "{}", text(&out));
     assert_eq!(env.installed(), ["chromium-156.0.1.1"]);
+    // A package's channel speaks for its own install only: its insecure
+    // 156.0.9.1 revokes nothing for other particles, and `neutron update`
+    // is not told to follow it.
+    assert!(!env.dir.join("cores/revoked.json").exists());
+    assert!(!env.dir.join("cores/channels.json").exists());
+
+    // Without --install-cores (a directory run by hand), the particle's own
+    // channel is not used.
+    let bare = Command::new(env!("CARGO_BIN_EXE_neutron"))
+        .args(["run", particle.to_str().unwrap()])
+        .env("NEUTRON_CORES", env.dir.join("no-cores"))
+        .env_remove("NEUTRON_UPDATE_URL")
+        .env("NEUTRON_UPDATE_ALLOW_FILE", "1")
+        .output()
+        .unwrap();
+    assert!(text(&bare).contains("no installed core satisfies"), "{}", text(&bare));
+    assert!(!env.dir.join("no-cores").exists());
 
     // Once installed, the channel is not needed.
     fs::remove_file(env.dir.join("server/stable.json")).unwrap();

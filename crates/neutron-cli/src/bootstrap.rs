@@ -1,15 +1,20 @@
 //! A particle's first start on a machine: when no installed core satisfies
-//! its engine (or its backend runtime), downloads one from its release
-//! channel and installs it in the per-user core store, where every later
-//! particle that needs it shares it.
+//! its engine (or its backend runtime), downloads one from a release channel
+//! and installs it in the per-user core store, where every later particle
+//! that needs it shares it.
 //!
-//! The channel is `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS` when set,
-//! otherwise the particle's [`CHANNEL_FILE`], which `neutron build` writes
-//! into packages:
+//! The channel is `NEUTRON_UPDATE_URL` and `NEUTRON_UPDATE_KEYS` when set.
+//! Otherwise, for a particle that came in a package (`neutron run
+//! --install-cores`, which packaged apps use), it is the particle's
+//! [`CHANNEL_FILE`], which `neutron build` writes:
 //!
 //! ```json
 //! { "url": "https://releases.example/neutron", "keys": ["<64 hex>"], "channel": "stable" }
 //! ```
+//!
+//! A package's channel speaks only for its own installs: it records no
+//! revocations and no channel for `neutron update`, and its anti-rollback
+//! state is kept apart from every other channel's.
 
 use crate::update::Source;
 use neutron_launcher::particle::Particle;
@@ -17,6 +22,7 @@ use neutron_launcher::{notify_user, runtime_requirement};
 use neutron_manager::{EngineRequirement, Store};
 use neutron_update::{current_platform, fetch_manifest, install_core, record_revocations, select_for_requirement, unix_now, MachineId};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
@@ -29,45 +35,71 @@ pub fn channel_file(url: &str, keys: &[String], channel: &str) -> String {
     json!({ "url": url, "keys": keys, "channel": channel }).to_string()
 }
 
-fn source_for(particle_dir: &Path) -> Result<Option<(Source, String)>, String> {
+struct Channel {
+    source: Source,
+    name: String,
+    /// From the environment, which the user set: its manifests may revoke
+    /// cores machine-wide and `neutron update` may follow it.
+    trusted: bool,
+}
+
+fn channel_for(particle_dir: &Path, package: bool) -> Result<Option<Channel>, String> {
     if std::env::var_os("NEUTRON_UPDATE_URL").is_some() {
-        return Ok(Some((Source::from_env()?, "stable".into())));
+        return Ok(Some(Channel { source: Source::from_env()?, name: "stable".into(), trusted: true }));
+    }
+    let path = particle_dir.join(CHANNEL_FILE);
+    if !package || !path.is_file() {
+        return Ok(None);
     }
     neutron_update::allow_file_urls(std::env::var_os("NEUTRON_UPDATE_ALLOW_FILE").is_some_and(|v| v == "1"));
-    let path = particle_dir.join(CHANNEL_FILE);
-    let Ok(text) = fs::read_to_string(&path) else { return Ok(None) };
     let bad = |e: String| format!("{}: {e}", path.display());
+    let text = fs::read_to_string(&path).map_err(|e| bad(e.to_string()))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
     let url = v["url"].as_str().ok_or_else(|| bad("no url".into()))?;
     let keys: Vec<&str> = v["keys"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    let channel = v["channel"].as_str().unwrap_or("stable");
-    if !neutron_manager::valid_engine(channel) {
-        return Err(bad(format!("bad channel name {channel:?}")));
+    let name = v["channel"].as_str().unwrap_or("stable");
+    if !neutron_manager::valid_engine(name) {
+        return Err(bad(format!("bad channel name {name:?}")));
     }
-    Ok(Some((Source::new(url.into(), keys, &path.display().to_string())?, channel.into())))
+    let source = Source::new(url.into(), keys, &path.display().to_string())?;
+    Ok(Some(Channel { source, name: name.into(), trusted: false }))
 }
 
-/// Installs the cores the particle needs and lacks. Without a channel it
-/// does nothing, and resolving the core reports what is missing.
-pub fn install_missing(particle: &Particle, store: &Store) -> Result<(), String> {
+/// Names this channel's anti-rollback state: the same channel name on
+/// another server or with other keys is another channel.
+fn state_name(channel: &Channel) -> String {
+    let mut keys: Vec<String> = channel.source.keys.iter().map(|k| k.to_hex()).collect();
+    keys.sort();
+    let id = Sha256::digest(format!("{}\0{}\0{}", channel.source.url, keys.join(","), channel.name));
+    format!("{}.{}.state.json", channel.name, &hex::encode(id)[..16])
+}
+
+/// Installs the cores the particle needs and lacks. Without a channel, or
+/// without a per-user store, it does nothing, and resolving the core
+/// reports what is missing. `package` allows the particle's own channel.
+pub fn install_missing(particle: &Particle, store: &Store, package: bool) -> Result<(), String> {
     let mut needs: Vec<Vec<EngineRequirement>> = vec![particle.engines.clone()];
     needs.extend(runtime_requirement(particle)?.map(|r| vec![r]));
     needs.retain(|reqs| store.resolve(reqs).is_none());
     if needs.is_empty() {
         return Ok(());
     }
-    let Some((source, channel)) = source_for(&particle.dir)? else { return Ok(()) };
-
-    // The per-user store, which needs no administrator rights. Per-machine
-    // stores come first in the search order, so a core installed there by
-    // an administrator still wins.
-    let root = store.roots.last().ok_or("no core root")?;
+    let Some(channel) = channel_for(&particle.dir, package)? else { return Ok(()) };
+    // The per-user store needs no administrator rights. Per-machine stores
+    // come first in the search order, so a core installed there by an
+    // administrator still wins.
+    let Some(root) = neutron_manager::user_root().filter(|r| store.roots.contains(r)) else { return Ok(()) };
     let state = root.join(".neutron-update");
     fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
-    // One install at a time: a particle started meanwhile waits here, then
-    // finds the core installed.
+
+    // One first-start install at a time: a particle started meanwhile waits
+    // here, then finds the core installed.
     let lock = fs::File::create(state.join("install.lock")).map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
+    if let Err(fs::TryLockError::WouldBlock) = lock.try_lock() {
+        eprintln!("neutron: waiting for another particle's core download");
+        notify_user(&particle.name, &particle.id, &format!("Setting up {}", particle.name), "Waiting for another app's download to finish.");
+        lock.lock().map_err(|e| e.to_string())?;
+    }
     needs.retain(|reqs| store.resolve(reqs).is_none());
     if needs.is_empty() {
         return Ok(());
@@ -75,22 +107,29 @@ pub fn install_missing(particle: &Particle, store: &Store) -> Result<(), String>
 
     let machine = MachineId::load_or_create(&state.join("machine-id")).map_err(|e| format!("machine ID: {e}"))?;
     let platform = current_platform();
-    let manifest = fetch_manifest(&source.manifest_url(&channel), &source.keys, &channel, unix_now(), &state.join(format!("{channel}.state.json")))
-        .map_err(|e| format!("release channel {channel}: {e}"))?;
-    record_revocations(root, &manifest).map_err(|e| format!("recording revocations: {e}"))?;
+    let name = &channel.name;
+    let manifest = fetch_manifest(&channel.source.manifest_url(name), &channel.source.keys, name, unix_now(), &state.join(state_name(&channel)))
+        .map_err(|e| format!("release channel {name}: {e}"))?;
+    if channel.trusted {
+        record_revocations(&root, &manifest).map_err(|e| format!("recording revocations: {e}"))?;
+    }
+    // Never install a release any store has revoked, whoever signed this
+    // manifest.
+    let revoked: Vec<String> = store.roots.iter().flat_map(|r| neutron_manager::revoked(r)).collect();
     for reqs in needs {
         let release = reqs
             .iter()
-            .find_map(|r| select_for_requirement(&manifest, r, platform, &machine))
+            .find_map(|r| select_for_requirement(&manifest, r, &revoked, platform, &machine))
             .ok_or_else(|| {
                 let wanted: Vec<String> = reqs.iter().map(|r| format!("{} {}", r.engine, r.range)).collect();
-                format!("release channel {channel} has no core for {} on {platform}", wanted.join(" or "))
+                format!("release channel {name} has no core for {} on {platform}", wanted.join(" or "))
             })?;
         let size = release.archives[platform].size;
         let what = format!("{} {} ({} MB)", release.engine, release.version, size.div_ceil(1_000_000));
         eprintln!("neutron: {} needs {what}; downloading it", particle.name);
-        notify_user(particle, &format!("Setting up {}", particle.name), &format!("Downloading {what}. {} starts when it is done.", particle.name));
-        install_core(store, root, release, &channel, platform, &state.join("work"))
+        notify_user(&particle.name, &particle.id, &format!("Setting up {}", particle.name), &format!("Downloading {what}. {} starts when it is done.", particle.name));
+        let recorded = channel.trusted.then_some(name.as_str());
+        install_core(store, &root, release, recorded, platform, &state.join("work"))
             .map_err(|e| format!("installing {}-{}: {e}", release.engine, release.version))?;
     }
     Ok(())

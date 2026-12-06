@@ -273,11 +273,12 @@ fn set_file_mode(_file: &fs::File, _executable: bool) -> io::Result<()> {
 
 /// Downloads, verifies, and installs a core release into `root` (one of the
 /// store's roots) through [`Store::install_dir`], and records that it came
-/// from `channel` (see [`crate::core_channel`]). Refuses insecure releases
+/// from `channel` (see [`crate::core_channel`]) if one is given. Without
+/// one, `neutron update` treats it as installed by hand. Refuses insecure releases
 /// and archives whose `core.json` names another engine or version.
 /// Temporary files go in a fresh directory under `work_dir` that is removed
 /// on every path.
-pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, channel: &str, platform: &str, work_dir: &Path) -> Result<InstalledCore> {
+pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, channel: Option<&str>, platform: &str, work_dir: &Path) -> Result<InstalledCore> {
     if release.insecure {
         return Err(Error::Insecure { release: release.label(), advisory: release.advisory.clone() });
     }
@@ -300,7 +301,9 @@ pub fn install_core(store: &Store, root: &Path, release: &CoreRelease, channel: 
         )));
     }
     let installed = store.install_dir(&extracted, root)?;
-    crate::policy::record_channel(root, &release.label(), channel)?;
+    if let Some(channel) = channel {
+        crate::policy::record_channel(root, &release.label(), channel)?;
+    }
     Ok(installed)
 }
 
@@ -418,11 +421,11 @@ mod tests {
         let a = core_archive(&tmp, "chromium", "156.0.1.1");
         let release = release("chromium", "156.0.1.1", a);
         let store = Store::new(vec![tmp.join("cores")]);
-        let err = install_core(&store, &tmp.join("cores"), &release, "stable", current_platform(), &shared).unwrap_err();
+        let err = install_core(&store, &tmp.join("cores"), &release, Some("stable"), current_platform(), &shared).unwrap_err();
         assert!(matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied), "{err}");
         assert!(store.list().is_empty());
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
-        install_core(&store, &tmp.join("cores"), &release, "stable", current_platform(), &shared).unwrap();
+        install_core(&store, &tmp.join("cores"), &release, Some("stable"), current_platform(), &shared).unwrap();
     }
 
     // Symlinks in archives are refused on Windows by design.
@@ -532,7 +535,7 @@ mod tests {
         let store = Store::new(vec![root.clone()]);
         let rel = release("chromium", "156.0.1.1", core_archive(&tmp, "chromium", "156.0.1.1"));
         let work = tmp.join("work");
-        let core = install_core(&store, &root, &rel, "stable", current_platform(), &work).unwrap();
+        let core = install_core(&store, &root, &rel, Some("stable"), current_platform(), &work).unwrap();
         assert_eq!(core.dir, root.join("chromium-156.0.1.1"));
         assert_eq!(fs::read(core.dir.join("lib/engine.so")).unwrap(), b"engine");
         assert!(leftovers(&work).is_empty());
@@ -548,21 +551,21 @@ mod tests {
 
         let mut bad_hash = release("chromium", "156.0.1.1", core_archive(&tmp, "chromium", "156.0.1.1"));
         bad_hash.archives.get_mut(platform).unwrap().sha256 = sha256_of(b"other");
-        assert!(matches!(install_core(&store, &root, &bad_hash, "stable", platform, &work), Err(Error::HashMismatch { .. })));
+        assert!(matches!(install_core(&store, &root, &bad_hash, Some("stable"), platform, &work), Err(Error::HashMismatch { .. })));
 
         // A validly hashed archive for 156.0.1.1 listed as 156.0.9.9.
         let lying = release("chromium", "156.0.9.9", core_archive(&tmp, "chromium", "156.0.1.1"));
-        assert!(matches!(install_core(&store, &root, &lying, "stable", platform, &work), Err(Error::ContentMismatch(_))));
+        assert!(matches!(install_core(&store, &root, &lying, Some("stable"), platform, &work), Err(Error::ContentMismatch(_))));
 
         let mut insecure = release("chromium", "156.0.1.1", core_archive(&tmp, "chromium", "156.0.1.1"));
         insecure.insecure = true;
-        assert!(matches!(install_core(&store, &root, &insecure, "stable", platform, &work), Err(Error::Insecure { .. })));
+        assert!(matches!(install_core(&store, &root, &insecure, Some("stable"), platform, &work), Err(Error::Insecure { .. })));
 
         let unsafe_tar = tar_gz(&[E::File("core.json", b"{}", 0o644), E::Symlink("x", "/etc")]);
         let unsafe_rel = release("chromium", "156.0.1.1", archive_for(&tmp, "u.tar.gz", &unsafe_tar));
-        assert!(matches!(install_core(&store, &root, &unsafe_rel, "stable", platform, &work), Err(Error::UnsafeArchive(_))));
+        assert!(matches!(install_core(&store, &root, &unsafe_rel, Some("stable"), platform, &work), Err(Error::UnsafeArchive(_))));
 
-        assert!(matches!(install_core(&store, &root, &bad_hash, "stable", "plan9-mips", &work), Err(Error::NoArchive { .. })));
+        assert!(matches!(install_core(&store, &root, &bad_hash, Some("stable"), "plan9-mips", &work), Err(Error::NoArchive { .. })));
         assert!(store.list().is_empty());
         assert!(leftovers(&work).is_empty(), "{:?}", leftovers(&work));
         assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));

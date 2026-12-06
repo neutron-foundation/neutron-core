@@ -154,20 +154,34 @@ pub fn default_roots() -> Vec<PathBuf> {
     if let Some(list) = std::env::var_os("NEUTRON_CORES") {
         return std::env::split_paths(&list).collect();
     }
-    let home = |rest: &str| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
     let mut roots = Vec::new();
     if cfg!(target_os = "macos") {
         roots.push(PathBuf::from("/Library/Application Support/Neutron/cores"));
-        roots.extend(home("Library/Application Support/Neutron/cores"));
     } else if cfg!(windows) {
-        roots.extend(std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("Neutron").join("cores")));
-        roots.extend(std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Neutron").join("cores")));
+        roots.extend(std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Neutron").join("cores")));
     } else {
         roots.push(PathBuf::from("/opt/neutron/cores"));
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home(".local/share"));
-        roots.extend(data.map(|d| d.join("neutron").join("cores")));
     }
+    roots.extend(user_root());
     roots
+}
+
+/// The per-user store root, which needs no administrator rights: the last
+/// entry of `NEUTRON_CORES` when it is set, otherwise the default per-user
+/// directory. None when the environment names no home directory.
+pub fn user_root() -> Option<PathBuf> {
+    if let Some(list) = std::env::var_os("NEUTRON_CORES") {
+        return std::env::split_paths(&list).last();
+    }
+    let home = |rest: &str| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
+    if cfg!(target_os = "macos") {
+        home("Library/Application Support/Neutron/cores")
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Neutron").join("cores"))
+    } else {
+        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home(".local/share"));
+        data.map(|d| d.join("neutron").join("cores"))
+    }
 }
 
 pub struct Store {
@@ -245,6 +259,9 @@ impl Store {
         let core = read_core(source)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a core: no valid core.json", source.display())))?;
         fs::create_dir_all(root)?;
+        // One install per root at a time: installers share the staging names.
+        let lock = fs::File::create(root.join(".install.lock"))?;
+        lock.lock()?;
         let name = InstalledCore::dir_name(&core.info);
         let staging = root.join(format!(".{name}.installing"));
         if staging.exists() {
@@ -545,7 +562,7 @@ mod tests {
         fs::write(src.join("lib/engine.so"), "new").unwrap();
         let again = store.install_dir(&src, &root).unwrap();
         assert_eq!(fs::read_to_string(again.dir.join("lib/engine.so")).unwrap(), "new");
-        let names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_dir()).map(|e| e.file_name()).collect();
         assert_eq!(names.len(), 1, "no staging or old directories left: {names:?}");
         store.remove(&again).unwrap();
         assert!(store.list().is_empty());

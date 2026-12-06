@@ -545,7 +545,7 @@ impl Relay<'_> {
                         let text = params["text"].as_str().unwrap_or_default().to_owned();
                         clipboard(move |c| c.set_text(text)).map(|_| json!({}))
                     }
-                    "notification.show" => notify(self.particle, &params),
+                    "notification.show" => notify(&self.particle.name, &self.particle.id, &params),
                     "tray.set" => self.set_tray(&params),
                     "tray.remove" => {
                         self.tray = None;
@@ -646,11 +646,12 @@ fn open_external(url: &str) -> Result<Value, Value> {
 
 /// Shows a desktop notification outside the core protocol, such as the
 /// launcher's own progress and errors; failures are ignored.
-pub fn notify_user(particle: &Particle, title: &str, body: &str) {
-    let _ = notify(particle, &json!({ "title": title, "body": body }));
+/// `bundle_id` is the app's bundle ID on macOS.
+pub fn notify_user(app_name: &str, bundle_id: &str, title: &str, body: &str) {
+    let _ = notify(app_name, bundle_id, &json!({ "title": title, "body": body }));
 }
 
-fn notify(particle: &Particle, params: &Value) -> Result<Value, Value> {
+fn notify(app_name: &str, bundle_id: &str, params: &Value) -> Result<Value, Value> {
     let title = params["title"].as_str().unwrap_or_default();
     if title.is_empty() {
         return Err(protocol::error("bad_params", "title is required"));
@@ -660,15 +661,17 @@ fn notify(particle: &Particle, params: &Value) -> Result<Value, Value> {
     // "Where is use_default?" dialog and blocks until someone answers it.
     // The particle's bundle ID names its runtime bundle (mac_bundle.rs); if
     // macOS does not know it, notifications are dropped rather than hang.
+    #[cfg(not(target_os = "macos"))]
+    let _ = bundle_id;
     #[cfg(target_os = "macos")]
     {
         static SET: std::sync::Once = std::sync::Once::new();
         SET.call_once(|| {
-            let _ = notify_rust::set_application(&particle.id);
+            let _ = notify_rust::set_application(bundle_id);
         });
     }
     notify_rust::Notification::new()
-        .appname(&particle.name)
+        .appname(app_name)
         .summary(title)
         .body(params["body"].as_str().unwrap_or_default())
         .show()
