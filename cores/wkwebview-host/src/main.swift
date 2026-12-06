@@ -279,6 +279,8 @@ final class Host {
   var pending: [Int: ([String: Any]) -> Void] = [:]
   var quitting = false
   lazy var appMenu = AppMenu(host: self)
+  var popup: PopupMenu?  // the newest menu.popup, open or about to open
+  var popupShowing = false
 
   init(settings: Settings, channel: Channel) {
     self.settings = settings
@@ -312,7 +314,7 @@ final class Host {
     channel.start(
       onMessage: { message in MainActor.assumeIsolated { self.dispatch(message) } },
       onClose: { MainActor.assumeIsolated { self.quit() } })
-    var caps = ["window", "webview", "ipc", "dialog", "app-menu"]
+    var caps = ["window", "webview", "ipc", "dialog", "menu", "app-menu"]
     if settings.testHooks { caps.append("test-hooks") }
     let version =
       Bundle(for: WKWebView.self).object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
@@ -353,7 +355,24 @@ final class Host {
     DispatchQueue.main.asyncAfter(deadline: .now() + 4) { exit(0) }
   }
 
+  // NSMenu.popUp runs the menu's own loop until it closes. It starts on the
+  // next turn, so the request handler returns first; channel messages are
+  // still handled while it is open.
+  func showPopup(_ menu: PopupMenu) {
+    popupShowing = true
+    DispatchQueue.main.async {
+      if !menu.answered, let entry = self.windows[menu.windowId] {
+        menu.menu.popUp(positioning: nil, at: menu.point, in: entry.view)
+        menu.closed()
+      }
+      self.popupShowing = false
+      if let next = self.popup, next !== menu, !next.answered { self.showPopup(next) }
+    }
+  }
+
   func windowClosed(_ id: Int) {
+    // Closing a window dismisses its popup.
+    if let p = popup, p.windowId == id { p.dismiss() }
     guard windows.removeValue(forKey: id) != nil else { return }
     channel.event("window.closed", ["windowId": id])
   }
@@ -383,6 +402,15 @@ final class Host {
       channel.respond(id)
       quit()
       return
+    case "test.choosePopup" where settings.testHooks:
+      let path = (p["path"] as? [Any] ?? []).compactMap(intValue).map(String.init).joined(separator: ",")
+      guard let open = popup, !open.answered, let item = open.items[path] else {
+        return channel.fail(id, "bad_params", "no open popup item at that path")
+      }
+      if let choice = item.representedObject as? PopupChoice, choice.enabled { open.chosen(item) }
+      open.dismiss()
+      channel.respond(id)
+      return
     case "menu.setApplicationMenu", "test.appMenu", "test.clickAppMenu":
       if method != "menu.setApplicationMenu" && !settings.testHooks { return channel.fail(id, "unknown_method", method) }
       do {
@@ -407,7 +435,7 @@ final class Host {
       }
       return
     case "window.close", "window.setTitle", "window.focus", "webview.navigate", "webview.executeScript",
-      "ipc.send", "dialog.openFile":
+      "ipc.send", "dialog.openFile", "menu.popup":
       break
     case "test.evaluate" where settings.testHooks:
       break
@@ -457,6 +485,22 @@ final class Host {
         let paths = response == .OK ? panel.urls.map(\.path) : []
         self.channel.respond(id, ["paths": paths])
       }
+    case "menu.popup":
+      let menu: PopupMenu
+      do {
+        menu = try PopupMenu(request: id, windowId: windowId, list: p["menu"], host: self)
+      } catch let e as MenuError {
+        return channel.fail(id, "bad_params", e.message)
+      } catch {
+        return channel.fail(id, "internal", "\(error)")
+      }
+      // x and y are in the page, in CSS pixels; WKWebView is flipped.
+      let zoom = view.pageZoom * view.magnification
+      menu.point = NSPoint(x: CGFloat(intValue(p["x"]) ?? 0) * zoom, y: CGFloat(intValue(p["y"]) ?? 0) * zoom)
+      // A newer popup dismisses the open one; it opens once that one has closed.
+      popup?.dismiss()
+      popup = menu
+      if !popupShowing { showPopup(menu) }
     case "test.evaluate":
       // Test-only (--neutron-test-hooks): the JSON result of awaiting the
       // script in the main frame's page world.
@@ -572,6 +616,106 @@ final class WindowEntry: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUID
         replyHandler(nil, text.isEmpty ? "invoke failed" : text)
       }
     }
+  }
+}
+
+// MARK: - Popup menus (menu.popup; docs/protocol.md, "Menus").
+
+final class PopupChoice: NSObject {
+  let id: String
+  let checkbox: Bool
+  let checked: Bool
+  let enabled: Bool  // the item and every submenu above it
+  init(id: String, checkbox: Bool, checked: Bool, enabled: Bool) {
+    self.id = id
+    self.checkbox = checkbox
+    self.checked = checked
+    self.enabled = enabled
+  }
+}
+
+@MainActor
+final class PopupMenu: NSObject {
+  let request: Int
+  let windowId: Int
+  let menu = NSMenu()
+  unowned let host: Host
+  var point = NSPoint.zero
+  var items: [String: NSMenuItem] = [:]  // "i,j,..." in the request's items
+  var answered = false
+  var count = 0
+
+  init(request: Int, windowId: Int, list: Any?, host: Host) throws {
+    self.request = request
+    self.windowId = windowId
+    self.host = host
+    super.init()
+    guard let list = list as? [Any] else { throw MenuError(message: "menu must be an array") }
+    try build(list, into: menu, path: "", enabled: true, depth: 1)
+  }
+
+  func build(_ list: [Any], into menu: NSMenu, path: String, enabled: Bool, depth: Int) throws {
+    if depth > 4 { throw MenuError(message: "menus nest at most 4 deep") }
+    menu.autoenablesItems = false
+    for (i, value) in list.enumerated() {
+      count += 1
+      if count > 256 { throw MenuError(message: "a menu has at most 256 items") }
+      guard let item = value as? [String: Any] else { throw MenuError(message: "menu items must be objects") }
+      let type = item["type"] as? String ?? "normal"
+      if type == "separator" {
+        menu.addItem(.separator())
+        continue
+      }
+      guard let label = item["label"] as? String else { throw MenuError(message: "menu item without a label") }
+      let itemEnabled = enabled && boolValue(item["enabled"], true)
+      let itemPath = path.isEmpty ? "\(i)" : "\(path),\(i)"
+      let entry = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+      entry.isEnabled = itemEnabled
+      if let sub = item["submenu"] {
+        guard let children = sub as? [Any] else { throw MenuError(message: "submenu must be an array") }
+        let submenu = NSMenu(title: label)
+        try build(children, into: submenu, path: itemPath, enabled: itemEnabled, depth: depth + 1)
+        entry.submenu = submenu
+        menu.addItem(entry)
+        continue
+      }
+      guard let id = item["id"] as? String, !id.isEmpty else { throw MenuError(message: "menu item \(jsonText(label)) needs an id") }
+      guard type == "normal" || type == "checkbox" else { throw MenuError(message: "unknown menu item type \(jsonText(type))") }
+      let checked = boolValue(item["checked"], false)
+      entry.representedObject = PopupChoice(id: id, checkbox: type == "checkbox", checked: checked, enabled: itemEnabled)
+      if type == "checkbox" { entry.state = checked ? .on : .off }
+      entry.target = self
+      entry.action = #selector(chosen(_:))
+      items[itemPath] = entry
+      menu.addItem(entry)
+    }
+  }
+
+  // Answers the request once: with the choice, or {} when dismissed.
+  func finish(_ result: [String: Any]) {
+    if answered { return }
+    answered = true
+    host.channel.respond(request, result)
+    if host.popup === self { host.popup = nil }
+  }
+
+  @objc func chosen(_ sender: NSMenuItem) {
+    guard let choice = sender.representedObject as? PopupChoice, choice.enabled else { return }
+    var result: [String: Any] = ["id": choice.id]
+    if choice.checkbox { result["checked"] = !choice.checked }
+    finish(result)
+  }
+
+  // Closes the menu, answering "dismissed" if nothing was chosen.
+  func dismiss() {
+    finish([:])
+    menu.cancelTrackingWithoutAnimation()
+  }
+
+  // The menu's loop ended. AppKit may send the chosen item's action just
+  // after; answer "dismissed" only if it has not come by then.
+  func closed() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.finish([:]) }
   }
 }
 
