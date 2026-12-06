@@ -1,0 +1,72 @@
+# Real keyboard and mouse input on Windows, for tests/e2e/win-menu.mjs.
+#   win-input.ps1 focus <window title>        brings the window to the front
+#   win-input.ps1 keys <vk,vk,...>            presses the keys in order, releases them in reverse
+#   win-input.ps1 clickmenu <title> <index>   clicks a top-level item of the window's menu bar
+#   win-input.ps1 shot <png path>             screenshots the primary screen
+param([string]$Command, [string]$Arg1, [string]$Arg2)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class NeutronInput {
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr menu, uint item, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+[NeutronInput]::SetProcessDPIAware() | Out-Null
+
+function Find-Particle([string]$title) {
+  $h = [NeutronInput]::FindWindowW('NeutronParticleWindow', $title)
+  if ($h -eq [IntPtr]::Zero) { throw "no window titled $title" }
+  $h
+}
+
+switch ($Command) {
+  'focus' {
+    $h = Find-Particle $Arg1
+    [NeutronInput]::ShowWindow($h, 9) | Out-Null
+    # Windows lets a process take the foreground right after a key press.
+    [NeutronInput]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+    [NeutronInput]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [NeutronInput]::SetForegroundWindow($h) | Out-Null
+    Start-Sleep -Milliseconds 300
+    if ([NeutronInput]::GetForegroundWindow() -ne $h) { throw 'the window did not come to the front' }
+    'focused'
+  }
+  'keys' {
+    $keys = $Arg1.Split(',') | ForEach-Object { [byte][Convert]::ToInt32($_, 16) }
+    foreach ($k in $keys) { [NeutronInput]::keybd_event($k, 0, 0, [UIntPtr]::Zero) }
+    [array]::Reverse($keys)
+    foreach ($k in $keys) { [NeutronInput]::keybd_event($k, 0, 2, [UIntPtr]::Zero) }
+    'pressed'
+  }
+  'clickmenu' {
+    $h = Find-Particle $Arg1
+    $r = New-Object NeutronInput+RECT
+    if (-not [NeutronInput]::GetMenuItemRect($h, [NeutronInput]::GetMenu($h), [uint32]$Arg2, [ref]$r)) { throw 'no such menu bar item' }
+    [NeutronInput]::SetCursorPos([int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2)) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [NeutronInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [NeutronInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    "clicked $($r.Left),$($r.Top)"
+  }
+  'shot' {
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $bmp.Save($Arg1, [System.Drawing.Imaging.ImageFormat]::Png)
+    'saved'
+  }
+  default { throw "unknown command $Command" }
+}

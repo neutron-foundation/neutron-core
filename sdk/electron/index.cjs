@@ -781,7 +781,10 @@ const toItem = (item) => (item instanceof MenuItem ? item : new MenuItem(item))
 function wireItems(menu, index, appMenu = false) {
 	const out = []
 	for (const item of menu.items) {
-		if (!item.visible) continue
+		// In the application menu a hidden item stays, so its accelerator works,
+		// as Electron's do; hidden submenus and other menus' hidden items go.
+		if (!item.visible && (!appMenu || item.type === 'submenu' || item.type === 'separator')) continue
+		const hidden = item.visible ? {} : { visible: false }
 		if (item.type === 'separator') {
 			out.push({ type: 'separator' })
 			continue
@@ -790,13 +793,27 @@ function wireItems(menu, index, appMenu = false) {
 			const expand = MENU_ROLES[String(item.role).toLowerCase()]
 			const role = nativeRole(item.role)
 			if (appMenu && expand) {
+				if (!item.visible) continue
 				const [label, submenu] = expand()
 				out.push({ label: item.label || label, enabled: item.enabled, submenu: wireItems(Menu.buildFromTemplate(submenu), index, true) })
 				continue
 			}
+			// The quit role runs app.quit() here, so before-quit and will-quit
+			// are emitted, with Electron's label and accelerator for each OS.
+			if (appMenu && role === 'quit') {
+				index.set(item._wireId, item)
+				const darwin = process.platform === 'darwin'
+				const label = item.label || (darwin ? `Quit ${app.getName()}` : process.platform === 'win32' ? 'Exit' : 'Quit')
+				const wire = { id: item._wireId, label: String(label), enabled: item.enabled, ...hidden }
+				const fallback = darwin ? 'CmdOrCtrl+Q' : process.platform === 'win32' ? undefined : 'Ctrl+Q'
+				const accelerator = wireAccelerator(item.accelerator ?? fallback, label)
+				if (accelerator !== undefined) wire.accelerator = accelerator
+				out.push(wire)
+				continue
+			}
 			if (appMenu && role) {
 				const named = { about: 'About', hide: 'Hide', quit: 'Quit' }[role]
-				const wire = { role, enabled: item.enabled }
+				const wire = { role, enabled: item.enabled, ...hidden }
 				const label = item.label || (named && `${named} ${app.getName()}`)
 				if (label) wire.label = String(label)
 				const accelerator = wireAccelerator(item.accelerator, label)
@@ -816,7 +833,7 @@ function wireItems(menu, index, appMenu = false) {
 		index.set(item._wireId, item)
 		const submenuRole = item.type === 'submenu' && item.role !== undefined ? String(item.role).toLowerCase() : undefined
 		const label = item.label || POPUP_ROLES[item.role] || (submenuRole && (SUBMENU_ROLE_LABELS[submenuRole] ?? MENU_ROLES[submenuRole]?.()[0])) || ''
-		const base = { label: String(label), enabled: item.enabled !== false }
+		const base = { label: String(label), enabled: item.enabled !== false, ...hidden }
 		if (appMenu && item.type !== 'submenu') {
 			const accelerator = wireAccelerator(item.accelerator, label)
 			if (accelerator !== undefined) base.accelerator = accelerator
@@ -833,10 +850,12 @@ function runItem(item, checked, win) {
 	if (!item) return
 	if (checked !== undefined) item.checked = checked
 	const event = { triggeredByAccelerator: false, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false }
+	// As in Electron, a role that Neutron runs here takes the place of click.
+	const role = String(item.role ?? '').toLowerCase()
 	try {
-		if (typeof item.click === 'function') item.click(item, win ?? undefined, event)
-		else if (item.role === 'quit') app.quit()
-		else if (item.role === 'close') win?.close()
+		if (role === 'quit') app.quit()
+		else if (role === 'close') win?.close()
+		else if (typeof item.click === 'function') item.click(item, win ?? undefined, event)
 	} catch (e) {
 		report(e)
 	}
@@ -896,7 +915,8 @@ class Menu extends Emitter {
 	static setApplicationMenu(menu) {
 		if (menu !== null && !(menu instanceof Menu)) throw new TypeError('Menu.setApplicationMenu: menu must be a Menu or null')
 		applicationMenu = menu
-		if (readyInfo) sendApplicationMenu()
+		// Electron on macOS leaves the menu bar as it is for null.
+		if (readyInfo && (menu || process.platform !== 'darwin')) sendApplicationMenu()
 	}
 	static getApplicationMenu() {
 		return applicationMenu

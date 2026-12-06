@@ -621,6 +621,7 @@ struct AppItem {
   enum Kind { kSeparator, kNormal, kCheckbox, kSubmenu, kRole } kind = kNormal;
   std::string label, id, role;
   bool enabled = true, checked = false;
+  bool visible = true;  // false: not shown, but its accelerator still works
   bool has_accel = false;
   bool bind = true;  // whether the accelerator is a window key, not only shown
   Accel accel;
@@ -798,6 +799,7 @@ bool ParseAppItems(CefRefPtr<CefListValue> list, int depth, int& count, std::vec
       continue;
     }
     item.enabled = d->GetType("enabled") != VTYPE_BOOL || d->GetBool("enabled");
+    item.visible = d->GetType("visible") != VTYPE_BOOL || d->GetBool("visible");
     bool has_label = d->GetType("label") == VTYPE_STRING;
     if (has_label)
       item.label = d->GetString("label").ToString();
@@ -971,6 +973,8 @@ class AppMenuDelegate : public CefMenuModelDelegate {
 
 void FillModel(CefRefPtr<CefMenuModel> model, const std::vector<AppItem>& items) {
   for (const AppItem& item : items) {
+    if (!item.visible)
+      continue;
     switch (item.kind) {
       case AppItem::kSeparator:
         model->AddSeparator();
@@ -1066,6 +1070,8 @@ bool SetApplicationMenu(CefRefPtr<CefListValue> list, std::string& error) {
 CefRefPtr<CefListValue> DescribeAppMenu(const std::vector<AppItem>& items) {
   CefRefPtr<CefListValue> list = CefListValue::Create();
   for (const AppItem& item : items) {
+    if (!item.visible)
+      continue;
     Dict d = NewDict();
     if (item.kind == AppItem::kSeparator) {
       d->SetBool("separator", true);

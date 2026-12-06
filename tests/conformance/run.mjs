@@ -98,6 +98,7 @@ async function appMenuChecks(windowId) {
 				{ type: 'separator' },
 				{ id: 'wrap', label: 'Wrap', type: 'checkbox', checked: true },
 				{ label: 'More', submenu: [{ id: 'deep', label: 'Deep', accelerator: 'Alt+Plus' }, { id: 'bare', label: 'Bare', accelerator: '+' }] },
+				{ id: 'secret', label: 'Secret', accelerator: 'CmdOrCtrl+Shift+K', visible: false },
 			],
 		},
 		{ label: 'Edit', submenu: [{ role: 'copy' }, { role: 'paste', label: 'Paste Here', enabled: false }] },

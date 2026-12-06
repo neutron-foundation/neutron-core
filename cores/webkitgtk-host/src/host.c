@@ -398,6 +398,7 @@ typedef struct AppItem {
   int kind;
   char *label, *id, *role;
   gboolean enabled, checked;
+  gboolean visible;    // FALSE: not shown, but its accelerator still works
   gboolean has_accel;  // a key to show
   gboolean bind;       // and to bind as a shortcut
   guint keyval;
@@ -563,6 +564,8 @@ static GPtrArray *parse_app_items(JsonArray *list, int depth, int *count, char *
     }
     JsonNode *enabled = json_object_get_member(o, "enabled");
     item->enabled = !(enabled && json_node_get_value_type(enabled) == G_TYPE_BOOLEAN && !json_node_get_boolean(enabled));
+    JsonNode *visible = json_object_get_member(o, "visible");
+    item->visible = !(visible && json_node_get_value_type(visible) == G_TYPE_BOOLEAN && !json_node_get_boolean(visible));
     JsonNode *label = json_object_get_member(o, "label");
     gboolean has_label = label && json_node_get_value_type(label) == G_TYPE_STRING;
     if (has_label)
@@ -797,7 +800,9 @@ static GMenu *build_gmenu(GPtrArray *items, Window *w, GSimpleActionGroup *group
         gtk_shortcut_controller_add_shortcut(
             shortcuts, gtk_shortcut_new(gtk_keyval_trigger_new(item->keyval, item->mods), gtk_named_action_new(detailed)));
     }
-    g_menu_append_item(section, entry);
+    // A hidden item keeps its action and shortcut but is not shown.
+    if (item->visible)
+      g_menu_append_item(section, entry);
     g_object_unref(entry);
   }
   g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
@@ -885,6 +890,8 @@ static JsonArray *describe_app_menu(GPtrArray *items) {
   JsonArray *out = json_array_new();
   for (guint i = 0; items && i < items->len; i++) {
     AppItem *item = g_ptr_array_index(items, i);
+    if (item->kind != ITEM_SEPARATOR && !item->visible)
+      continue;
     JsonObject *o = json_object_new();
     if (item->kind == ITEM_SEPARATOR) {
       json_object_set_boolean_member(o, "separator", TRUE);

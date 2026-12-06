@@ -262,8 +262,18 @@ test('Menu.popup and Tray map onto menu.popup and tray.set', async (t) => {
 	})
 })
 
+// The appmenu fixture, standing in for an OS (FIXTURE_PLATFORM).
+function appMenuFixture(platform) {
+	process.env.FIXTURE_PLATFORM = platform
+	try {
+		return new FakeLauncher(path.join(fixtures, 'appmenu'), 'main.js', { info: { name: 'Chat', capabilities: ['window', 'webview', 'ipc', 'app-menu'] } })
+	} finally {
+		delete process.env.FIXTURE_PLATFORM
+	}
+}
+
 test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
-	const l = new FakeLauncher(path.join(fixtures, 'appmenu'), 'main.js', { info: { name: 'Chat', capabilities: ['window', 'webview', 'ipc', 'app-menu'] } })
+	const l = appMenuFixture('darwin')
 	t.after(() => l.kill())
 	await new Promise((r) => setTimeout(r, 200))
 	assert.equal(l.received.filter((m) => m.method).length, 0, 'a menu set before ready waits for it')
@@ -282,7 +292,8 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 				{ role: 'hideOthers', enabled: true },
 				{ role: 'unhide', enabled: true },
 				{ type: 'separator' },
-				{ role: 'quit', enabled: true, label: 'Quit Chat' },
+				// quit is the shim's own item, so app.quit() runs and emits its events.
+				{ label: 'Quit Chat', enabled: true, accelerator: 'CmdOrCtrl+Q' },
 			],
 		},
 		{
@@ -292,7 +303,9 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 				{ label: 'New Chat', enabled: true, accelerator: 'CmdOrCtrl+N' },
 				{ label: 'Mute', enabled: true, type: 'checkbox', checked: true },
 				// toggleDevTools is left out; a role with its own label and accelerator keeps them.
-				{ role: 'quit', enabled: true, label: 'Quit Now', accelerator: 'Ctrl+Q' },
+				{ label: 'Quit Now', enabled: true, accelerator: 'Ctrl+Q' },
+				// A hidden item stays, hidden, so its accelerator works; a hidden submenu goes.
+				{ label: 'Secret', enabled: true, visible: false, accelerator: 'CmdOrCtrl+Shift+K' },
 				// Spaces go; `++` is the plus key; keys the core does not know, and null, are left out.
 				{ label: 'Spaced', enabled: true, accelerator: 'Cmd+Shift+S' },
 				{ label: 'Zoom In', enabled: true, accelerator: 'CmdOrCtrl+Plus' },
@@ -307,7 +320,7 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 		},
 		{ label: 'Help', enabled: true, submenu: [{ label: 'Docs', enabled: true }] },
 	])
-	assert.equal(ids.length, 7)
+	assert.equal(ids.length, 10)
 	assert.match(l.stderr, /MenuItem accelerator 'numadd' on 'Numpad' is not supported by Neutron/)
 	assert.doesNotMatch(l.stderr, /accelerator 'null'/)
 	assert.match(l.stderr, /MenuItem role 'toggleDevTools' is not supported by Neutron yet/)
@@ -332,6 +345,35 @@ test('Menu.setApplicationMenu maps onto menu.setApplicationMenu', async (t) => {
 	l.event('menu.clicked', { id: newChat.id, windowId: 100 })
 	await new Promise((r) => setTimeout(r, 100))
 	assert.equal(l.lines().filter((x) => x.startsWith('new window')).length, 2)
+
+	const [, , quitNow, secret] = params.menu[1].submenu
+	l.event('menu.clicked', { id: secret.id })
+	await l.waitForLine('secret')
+
+	// On macOS, null leaves the menu bar as it is.
+	const sets = () => l.received.filter((m) => m.method === 'menu.setApplicationMenu').length
+	const before = sets()
+	l.message(100, 'clear')
+	await new Promise((r) => setTimeout(r, 200))
+	assert.equal(sets(), before)
+
+	// Quit goes through app.quit(): its events, not the item's click.
+	l.event('menu.clicked', { id: quitNow.id })
+	await l.waitForRequest('app.quit')
+	assert.deepEqual(l.lines().filter((x) => /quit/.test(x)), ['before-quit', 'will-quit'])
+})
+
+test('Menu.setApplicationMenu on Windows: Exit has no key, and null removes the bar', async (t) => {
+	const l = appMenuFixture('win32')
+	t.after(() => l.kill())
+	l.ready()
+	const { params } = await l.waitForRequest('menu.setApplicationMenu')
+	const quit = params.menu[0].submenu.at(-1)
+	assert.deepEqual([quit.label, quit.accelerator], ['Exit', undefined])
+	await l.waitForRequest('window.create')
+	l.message(100, 'clear')
+	const cleared = await l.waitFor((m) => m.method === 'menu.setApplicationMenu' && m.params.menu.length === 0)
+	assert.deepEqual(cleared.params.menu, [])
 })
 
 test('Menu.setApplicationMenu on a core without app-menu warns and sends nothing', async (t) => {
