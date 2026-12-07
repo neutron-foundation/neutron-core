@@ -30,4 +30,5 @@ Install a core by extracting it and running `neutron cores install <extracted di
 - Binaries are not notarized (macOS) or Authenticode-signed (Windows).
 - On Ubuntu 24.04 the Chromium sandbox needs Neutron's AppArmor profile or a SUID `chrome-sandbox` (`chown root:root` and `chmod 4755` in the installed core).
 - The system webview cores record the webview version of the machine that built them.
+- The WebKitGTK core needs GLib 2.76 or later, such as Ubuntu 24.04. On older systems, such as Debian 12 (GLib 2.74), it fails to start with `undefined symbol: g_string_free_and_steal`.
 - Electron's `requestSingleInstanceLock` always succeeds, and `preload` scripts are refused.
