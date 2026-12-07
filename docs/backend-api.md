@@ -18,6 +18,8 @@ Requests the launcher answers itself:
 | --- | --- | --- |
 | `app.info` | none | `id`, `name`, `version`, `dataDir` (the particle's own data directory, outside the engine profile), `engine`, `engineVersion`, `capabilities` |
 | `app.quit` | none | `{}`; closes the host, then ends the backend's stdin |
+| `app.restart` | none | `{}`; quits as `app.quit` does, then starts the app again, running the newest installed update (see `docs/updates.md`, "Particle updates") |
+| `app.promptRestart` | none | Asks the user in a native dialog (Restart or Later) whether to restart into the update `app.updateReady` announced, and answers `{ "restart": bool }` once they choose; on Restart the app then restarts. Where no dialog can be shown (no display or zenity on Linux), a notification says the update opens on the next start, and the answer is `false`. Error `denied` when no update is ready or the dialog is already open. |
 | `shell.openExternal` | `url` | `{}`; only `https:`, `http:`, and `mailto:` URLs, otherwise error `denied` |
 | `clipboard.readText` | none | `text` |
 | `clipboard.writeText` | `text` | `{}` |
@@ -40,6 +42,7 @@ The tray belongs to the OS, not the engine, so the launcher owns it and it works
 | Event `ipc.message` | `windowId`, `channel`, `payload`, `origin` | From a page's `neutron.send`. |
 | Event `webview.loaded` | `windowId`, `url` | |
 | Event `window.closed` | `windowId` | The launcher does not quit by itself; the backend decides. |
+| Event `app.updateReady` | `version` | A newer version of this packaged app was installed while it runs (checked every minute); sent once per version, after `app.ready`. The backend decides when to restart. A particle without a backend gets the restart prompt instead. |
 | Event `tray.clicked` | none | The tray icon was activated (usually a left click). |
 | Event `menu.clicked` | `id`, `checked` for checkboxes, `windowId` of the focused window if any | Forwarded from the host: an application menu item was chosen. |
 | Event `tray.menuClicked` | `id`, and `checked` (the new state) for checkboxes | A tray menu item was chosen. |
@@ -78,6 +81,9 @@ appMenu.on('click', ({ id, checked, window }) => {})
 await tray.remove()
 
 app.on('window-all-closed', () => {})     // default without listeners: app.quit()
+app.on('update-ready', ({ version }) => {}) // default without listeners: app.promptRestart()
+await app.promptRestart()                  // true if the user chose Restart
+await app.restart()
 app.quit()
 ```
 

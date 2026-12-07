@@ -101,6 +101,24 @@ pub fn choose(packaged: &Particle) -> Option<(Particle, ParticleLease)> {
     None
 }
 
+/// The version of the newest installed update of the packaged particle
+/// that is newer than `running` and that a start would run, for the
+/// restart prompt. Registers nothing and prints nothing.
+pub fn newer(packaged: &Particle, running: &Version) -> Option<String> {
+    let data = data_dir();
+    let (s, name) = package_channel(&packaged.dir).ok().flatten()?;
+    let source = package_source(&s, &name);
+    let versions = versions_dir(&data, &packaged.id, &source);
+    if !data.is_absolute() || private_dirs(&data, &packaged.id, &versions).is_err() {
+        return None;
+    }
+    particle_versions(&versions).into_iter().rev().take_while(|(v, _)| v > running).find_map(|(v, dir)| {
+        let p = Particle::load(&dir).ok()?;
+        let ok = version_source(&dir).as_ref() == Some(&source) && p.id == packaged.id && Version::parse(&p.version).ok() == Some(v.clone());
+        ok.then(|| v.to_string())
+    })
+}
+
 /// Checks that only this user (or root) can change the directories that
 /// hold particle `id`'s updates, as for the download work directory.
 fn private_dirs(data: &Path, id: &str, versions: &Path) -> io::Result<()> {

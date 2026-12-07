@@ -7,6 +7,7 @@
 pub mod mac_bundle;
 pub mod particle;
 pub mod progress;
+mod restart;
 // Public only for tests/tray.rs, which needs the real main thread.
 #[doc(hidden)]
 pub mod tray;
@@ -30,6 +31,33 @@ pub struct Options {
     pub debug_port: Option<u16>,
     /// Extra switches for the host, such as `--no-sandbox`.
     pub host_args: Vec<String>,
+    /// Looks for an update of the particle installed while it runs.
+    pub update_check: Option<UpdateCheck>,
+}
+
+/// Called every `every` while the particle runs; returns the version of a
+/// newer installed update, if there is one. The particle is told once per
+/// version (see docs/backend-api.md, `app.updateReady`).
+#[derive(Clone)]
+pub struct UpdateCheck {
+    pub newer: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    pub every: Duration,
+}
+
+impl std::fmt::Debug for UpdateCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateCheck").field("every", &self.every).finish_non_exhaustive()
+    }
+}
+
+/// How a particle's run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exit {
+    /// The process exit code.
+    pub code: i32,
+    /// The particle (or the user, through the restart prompt) asked to be
+    /// started again, to run an update.
+    pub restart: bool,
 }
 
 enum Input {
@@ -38,6 +66,11 @@ enum Input {
     Backend(Message),
     BackendClosed,
     Tray(tray::TrayEvent),
+    /// A newer version of the particle is installed.
+    UpdateReady(String),
+    /// The restart prompt was answered; `id` is the backend's request, if
+    /// it asked.
+    PromptAnswered { id: Option<i64>, restart: bool },
 }
 
 static PROTOCOL_ERROR: AtomicBool = AtomicBool::new(false);
@@ -265,13 +298,13 @@ pub fn data_dir_of(particle: &Particle) -> PathBuf {
     particle::data_dir().join("particles").join(&particle.id).join("data")
 }
 
-/// Runs a particle until it quits. Returns the process exit code.
-pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
+/// Runs a particle until it quits.
+pub fn run(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<Exit, String> {
     // On macOS the tray needs the main thread, so the relay moves off it.
     tray::run_on_worker(|| relay(particle, core, runtime, options))
 }
 
-fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<i32, String> {
+fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCore>, options: &Options) -> Result<Exit, String> {
     // Held until the particle exits, so updates never remove a core it runs on.
     let _leases = [Some(core), runtime]
         .into_iter()
@@ -305,8 +338,28 @@ fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCo
         windows: 0,
         started: false,
         tray: None,
-        events: tx,
+        events: tx.clone(),
+        update: None,
+        prompting: false,
+        restart: false,
     };
+    if let Some(check) = options.update_check.clone() {
+        // Ends with the process; a send fails once the relay is gone.
+        thread::spawn(move || {
+            let mut told = None;
+            loop {
+                thread::sleep(check.every);
+                if let Some(v) = (check.newer)() {
+                    if told.as_ref() != Some(&v) {
+                        told = Some(v.clone());
+                        if tx.send(Input::UpdateReady(v)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
     let mut host_open = true;
     let mut backend_failed = None;
     let mut deadline: Option<Instant> = None;
@@ -381,6 +434,28 @@ fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCo
                     b.send(&Message::Event { name, params });
                 }
             }
+            Input::UpdateReady(version) => {
+                relay.update = Some(version.clone());
+                match backend.as_mut() {
+                    // The backend decides; before app.ready it learns of
+                    // the update with app.ready.
+                    Some(b) if relay.started => b.send(&Message::Event { name: "app.updateReady".into(), params: json!({ "version": version }) }),
+                    Some(_) => {}
+                    None => {
+                        relay.prompt(None);
+                    }
+                }
+            }
+            Input::PromptAnswered { id, restart } => {
+                relay.prompting = false;
+                if let (Some(id), Some(b)) = (id, backend.as_mut()) {
+                    b.send(&Message::Response { id, outcome: Ok(json!({ "restart": restart })) });
+                }
+                if restart {
+                    relay.restart = true;
+                    relay.quit(&mut host);
+                }
+            }
         }
     }
     if let Some(mut b) = backend {
@@ -389,10 +464,11 @@ fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCo
     }
     host.close_stdin();
     let status = wait_or_kill(&mut host.child, HOST_EXIT_GRACE).map_err(|e| e.to_string())?;
+    let restart = relay.restart;
     if PROTOCOL_ERROR.load(Ordering::Relaxed) {
-        return Ok(1);
+        return Ok(Exit { code: 1, restart });
     }
-    Ok(backend_failed.unwrap_or(status.code().unwrap_or(1)))
+    Ok(Exit { code: backend_failed.unwrap_or(status.code().unwrap_or(1)), restart })
 }
 
 struct Relay<'a> {
@@ -409,8 +485,15 @@ struct Relay<'a> {
     started: bool,
     /// The particle's tray icon, from `tray.set` until `tray.remove`.
     tray: Option<tray::Tray>,
-    /// The launcher's own queue, for events from the tray.
+    /// The launcher's own queue, for events from the tray and the restart
+    /// prompt.
     events: Sender<Input>,
+    /// The newest update installed while the particle runs.
+    update: Option<String>,
+    /// The restart prompt is open.
+    prompting: bool,
+    /// Start the particle again once it quits.
+    restart: bool,
 }
 
 impl Relay<'_> {
@@ -419,6 +502,39 @@ impl Relay<'_> {
         self.next_host_id += 1;
         self.host_ids.insert(id, None);
         id
+    }
+
+    /// Quits the host; the particle then ends as on `app.quit`.
+    fn quit(&mut self, host: &mut Peer) {
+        // Before core.hello the host takes no requests; closing its input
+        // quits it.
+        if self.started {
+            let id = self.own_host_id();
+            host.send(&Message::Request { id, method: "app.quit".into(), params: json!({}) });
+        } else {
+            host.close_stdin();
+        }
+    }
+
+    /// Asks the user, on a thread of its own, whether to restart into the
+    /// newest update. Where no dialog can be shown, a notification says the
+    /// update opens next time, and the answer is later. Returns false when
+    /// there is no update or a prompt is already open.
+    fn prompt(&mut self, id: Option<i64>) -> bool {
+        let Some(version) = self.update.clone() else { return false };
+        if self.prompting {
+            return false;
+        }
+        self.prompting = true;
+        let (name, pid, tx) = (self.particle.name.clone(), self.particle.id.clone(), self.events.clone());
+        thread::spawn(move || {
+            let restart = restart::ask(&name, &version).unwrap_or_else(|| {
+                notify_user(&name, &pid, &format!("{name} {version} is ready"), &format!("It opens the next time you start {name}."));
+                false
+            });
+            let _ = tx.send(Input::PromptAnswered { id, restart });
+        });
+        true
     }
 
     fn set_tray(&mut self, params: &Value) -> Result<Value, Value> {
@@ -457,7 +573,12 @@ impl Relay<'_> {
                     "engine": params["engine"], "engineVersion": params["engineVersion"], "capabilities": params["capabilities"],
                 });
                 match backend {
-                    Some(b) => b.send(&Message::Event { name: "app.ready".into(), params: self.info.clone() }),
+                    Some(b) => {
+                        b.send(&Message::Event { name: "app.ready".into(), params: self.info.clone() });
+                        if let Some(v) = &self.update {
+                            b.send(&Message::Event { name: "app.updateReady".into(), params: json!({ "version": v }) });
+                        }
+                    }
                     None => {
                         let w = &p.window;
                         let id = self.own_host_id();
@@ -530,16 +651,18 @@ impl Relay<'_> {
                 let outcome = match method.as_str() {
                     "app.info" => Ok(self.info.clone()),
                     "app.quit" => {
-                        // Before core.hello the host takes no requests;
-                        // closing its input quits it.
-                        if self.started {
-                            let qid = self.own_host_id();
-                            host.send(&Message::Request { id: qid, method: "app.quit".into(), params: json!({}) });
-                        } else {
-                            host.close_stdin();
-                        }
+                        self.quit(host);
                         Ok(json!({}))
                     }
+                    "app.restart" => {
+                        self.restart = true;
+                        self.quit(host);
+                        Ok(json!({}))
+                    }
+                    // Answered when the user answers.
+                    "app.promptRestart" if self.prompt(Some(id)) => return,
+                    "app.promptRestart" if self.update.is_none() => Err(protocol::error("denied", "no update is ready")),
+                    "app.promptRestart" => Err(protocol::error("denied", "the restart prompt is already open")),
                     "shell.openExternal" => open_external(params["url"].as_str().unwrap_or_default()),
                     "clipboard.readText" => clipboard(|c| c.get_text()).map(|text| json!({ "text": text })),
                     "clipboard.writeText" => {

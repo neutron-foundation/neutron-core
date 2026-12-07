@@ -462,3 +462,19 @@ test('events in the same read as the window.create reply reach the new window', 
 	for (const line of ['ready-to-show', 'loadFile resolved', 'closed', 'window-all-closed']) assert.equal(await l.waitForLine(line), line)
 	assert.deepEqual(l.garbage, [])
 })
+
+test("app.updateReady: without an 'update-ready' listener the app asks the user to restart", async (t) => {
+	for (const listen of [false, true]) {
+		const l = new FakeLauncher(path.join(fixtures, 'update'), 'main.mjs', { env: listen ? { LISTEN: '1' } : {} })
+		t.after(() => l.kill())
+		l.ready()
+		// Sent before the backend's listener is attached, as the launcher may.
+		l.event('app.updateReady', { version: '2.0.0' })
+		if (listen) {
+			assert.equal(await l.waitForLine('update-ready '), 'update-ready 2.0.0')
+			assert.ok(!l.received.some((m) => m.method === 'app.promptRestart'))
+		} else {
+			await l.waitFor((m) => m.method === 'app.promptRestart')
+		}
+	}
+})

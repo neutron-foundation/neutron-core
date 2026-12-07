@@ -85,6 +85,15 @@ function onEvent({ event, params }) {
 			for (const r of readyWaiters.splice(0)) r(params)
 			emitter.emit('ready', params)
 			break
+		case 'app.updateReady':
+			// After code that awaits app.ready() has run, since the launcher
+			// sends this right after app.ready when the update was already
+			// installed. Default without listeners: ask the user to restart.
+			setImmediate(() => {
+				if (emitter.listenerCount('update-ready') > 0) guarded(() => emitter.emit('update-ready', { version: params.version }))
+				else app.promptRestart().catch(() => {})
+			})
+			break
 		case 'ipc.message':
 			for (const l of [...(listeners.get(params.channel) ?? [])])
 				l(params.payload, { windowId: params.windowId, origin: params.origin, window: openWindows.get(params.windowId) })
@@ -207,6 +216,15 @@ export const app = {
 	},
 	quit() {
 		return request('app.quit').then(() => {})
+	},
+	// Quits and starts the app again, running the newest installed update.
+	restart() {
+		return request('app.restart').then(() => {})
+	},
+	// Asks the user whether to restart into the update; resolves with
+	// whether they chose to (the app then quits and starts again).
+	promptRestart() {
+		return request('app.promptRestart').then((r) => r.restart)
 	},
 	on(event, listener) {
 		emitter.on(event, listener)

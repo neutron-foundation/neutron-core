@@ -60,6 +60,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// Starts this app again with the same arguments, to run an update. An
+/// AppImage or MSIX app starts through its AppImage file or alias, since
+/// its mount or versioned directory may not outlast this process.
+fn restart() {
+    let exe = match schedule::this_exe() {
+        Ok(e) => e,
+        Err(e) => return eprintln!("neutron: not restarting: {e}"),
+    };
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
+    match std::process::Command::new(&exe).args(&args).spawn() {
+        Ok(_) => eprintln!("neutron: restarting to run an update"),
+        Err(e) => eprintln!("neutron: not restarting: {}: {e}", exe.display()),
+    }
+}
+
 /// The particle of an app `neutron build` made: beside the executable on
 /// Windows, in Contents/Resources on macOS.
 fn bundled_particle() -> Option<PathBuf> {
@@ -94,6 +109,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             // A packaged app runs the newest update its channel installed,
             // or the package itself when that update cannot start (such as
             // offline, when it needs a core that is not installed).
+            let packaged = particle.clone();
             let (particle, _particle_lease, (core, runtime)) = match install_cores.then(|| selfupdate::choose(&particle)).flatten() {
                 Some((update, lease)) => match cores(&update) {
                     Ok(c) => (update, Some(lease), c),
@@ -124,7 +140,21 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
                     eprintln!("neutron: recording core use: {e}");
                 }
             }
-            run(&particle, &core, runtime.as_ref(), &options)
+            if install_cores {
+                // An update installed while it runs is offered to the
+                // particle, or the user (selfupdate.rs, newer).
+                if let Ok(running) = semver::Version::parse(&particle.version) {
+                    options.update_check = Some(neutron_launcher::UpdateCheck {
+                        newer: std::sync::Arc::new(move || selfupdate::newer(&packaged, &running)),
+                        every: std::time::Duration::from_secs(60),
+                    });
+                }
+            }
+            let exit = run(&particle, &core, runtime.as_ref(), &options)?;
+            if exit.restart {
+                restart();
+            }
+            Ok(exit.code)
         }
         ["build", dir, rest @ ..] => {
             let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());

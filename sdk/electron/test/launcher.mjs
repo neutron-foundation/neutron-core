@@ -18,7 +18,7 @@ export function encode(message) {
 
 export class FakeLauncher extends EventEmitter {
 	// dir: particle directory (the backend's cwd); entry: script in it.
-	constructor(dir, entry, { info = {} } = {}) {
+	constructor(dir, entry, { info = {}, env = {} } = {}) {
 		super()
 		this.info = { id: 'dev.neutron.test', name: 'Test', version: '1.2.3', dataDir: '/data/test', engine: 'chromium', engineVersion: '156.0.0.0', capabilities: ['window', 'webview', 'ipc', 'dialog'], ...info }
 		this.received = [] // every message the backend sent, in order
@@ -32,7 +32,7 @@ export class FakeLauncher extends EventEmitter {
 		this.quitRequested = false
 		// Optional per-method overrides: method -> (params, message) => result | throws {code, message}
 		this.answers = {}
-		this.child = spawn(process.execPath, ['--import', register, entry], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] })
+		this.child = spawn(process.execPath, ['--import', register, entry], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } })
 		this.exited = once(this.child, 'exit').then(([code, signal]) => ({ code, signal }))
 		let buffer = Buffer.alloc(0)
 		this.child.stdout.on('data', (chunk) => {
@@ -130,6 +130,8 @@ export class FakeLauncher extends EventEmitter {
 				this.quitRequested = true
 				respond({})
 				return setImmediate(() => this.child.stdin.end())
+			case 'app.promptRestart':
+				return respond({ restart: false })
 			case 'shell.openExternal':
 				if (!/^(https?|mailto):/.test(params.url)) return fail('denied', `${params.url} is not allowed`)
 				return respond({})
