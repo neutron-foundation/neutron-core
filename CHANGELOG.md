@@ -6,7 +6,7 @@ The first release of Neutron: desktop web apps (particles) that share installed 
 
 ### Files
 
-- `neutron-0.1.0-<target>`: the `neutron` command for Linux x64, macOS arm64, and Windows x64. It runs particles, installs and updates cores, and packages particles.
+- `neutron-0.1.0-<target>`: the `neutron` command for Linux x64 (glibc 2.35 or later, such as Ubuntu 22.04 and Debian 12), macOS arm64, and Windows x64. It runs particles, installs and updates cores, and packages particles.
 - `neutron_0.1.0_amd64.deb`: the `neutron` package that particle `.deb` packages depend on.
 - `chromium-156.0.8078.129-linux-x64.tar.xz`: the Chromium core (CEF 156) for Linux.
 - `webkitgtk-system-*-linux-x64.tar.gz`, `wkwebview-system-*-macos-arm64.tar.gz`, `webview2-system-*-windows-x64.zip`: system webview cores for WebKitGTK 6 (built on Ubuntu 24.04), WKWebView (macOS 14 or later), and WebView2.
