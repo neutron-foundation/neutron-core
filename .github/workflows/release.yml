@@ -1,0 +1,208 @@
+# Builds the release files: the neutron command for each OS (and its .deb),
+# the Node runtime core for each OS, and the Chromium, WebKitGTK, WKWebView,
+# and WebView2 cores. For a pushed v* tag it publishes them as a GitHub
+# release with that version's notes from CHANGELOG.md; run by hand, it only
+# builds them, as workflow artifacts.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CEF_VERSION: 156.0.34+g69a489b+chromium-156.0.8078.129
+
+jobs:
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, platform: linux-x64 }
+          - { os: macos-15, target: aarch64-apple-darwin, platform: macos-arm64 }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, platform: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash } }
+    steps:
+      # actions/checkout cannot fetch this repository because it uses SHA-256
+      # object IDs.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Build the neutron command
+        run: |
+          set -x
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          cargo build --release -p neutron-cli
+          exe=target/release/neutron; [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          test "$("$exe" --version | tr -d '\r')" = "neutron $version"
+          name=neutron-$version-${{ matrix.target }}
+          mkdir -p out "$RUNNER_TEMP/$name"
+          cp "$exe" README.md LICENSE CHANGELOG.md "$RUNNER_TEMP/$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd "$RUNNER_TEMP" && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/out/$name.zip" "$name")
+          else
+            tar -C "$RUNNER_TEMP" -czf "out/$name.tar.gz" "$name"
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then packaging/neutron-deb.sh "$exe" out; fi
+          echo "EXE=$exe" >> "$GITHUB_ENV"
+      - name: Assemble the Node runtime core
+        run: |
+          set -x
+          node=$(node -p process.execPath)
+          [ "$RUNNER_OS" = Windows ] && node=$(cygpath -u "$node")
+          core=$(packaging/node-core.sh "$node" "$RUNNER_TEMP/cores" | tail -1)
+          name=$(basename "$core")
+          NEUTRON_CORES="$RUNNER_TEMP/store" "$EXE" cores install "$core"
+          NEUTRON_CORES="$RUNNER_TEMP/store" "$EXE" cores list | grep -q "^node"
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd "$RUNNER_TEMP/cores" && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/out/$name-${{ matrix.platform }}.zip" "$name")
+          else
+            tar -C "$RUNNER_TEMP/cores" -czf "out/$name-${{ matrix.platform }}.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  chromium-linux:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build libx11-dev
+      - name: Build the host and assemble the core
+        run: |
+          set -x
+          curl -sSL "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION//+/%2B}_linux64_minimal.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          cef="$RUNNER_TEMP/cef_binary_${CEF_VERSION}_linux64_minimal"
+          cmake -G Ninja -S cores/cef-host -B build/cef-host -DCEF_ROOT="$cef"
+          ninja -C build/cef-host
+          core=$(spikes/phase0/linux/install-core.sh "$cef" build/cef-host/neutron-core-host "$RUNNER_TEMP/cores")
+          cargo build -q --release -p neutron-cli
+          NEUTRON_CORES="$RUNNER_TEMP/store" target/release/neutron cores install "$core"
+          mkdir -p out
+          tar -C "$RUNNER_TEMP/cores" -cJf "out/$(basename "$core")-linux-x64.tar.xz" "$(basename "$core")"
+      - uses: actions/upload-artifact@v4
+        with: { name: core-chromium-linux-x64, path: out/*, if-no-files-found: error }
+
+  webkitgtk:
+    runs-on: ubuntu-24.04
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Install WebKitGTK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build pkg-config libwebkitgtk-6.0-dev libjson-glib-dev
+      - name: Build the host and assemble the core
+        run: |
+          set -x
+          cmake -G Ninja -S cores/webkitgtk-host -B build/webkitgtk-host
+          ninja -C build/webkitgtk-host
+          core=$(cores/webkitgtk-host/assemble-core.sh build/webkitgtk-host/neutron-webkitgtk-host "$RUNNER_TEMP/cores")
+          mkdir -p out
+          tar -C "$RUNNER_TEMP/cores" -czf "out/webkitgtk-$(basename "$core")-linux-x64.tar.gz" "$(basename "$core")"
+      - uses: actions/upload-artifact@v4
+        with: { name: core-webkitgtk-linux-x64, path: out/*, if-no-files-found: error }
+
+  wkwebview:
+    runs-on: macos-15
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Build the host and assemble the core
+        run: |
+          set -x
+          core=$(cores/wkwebview-host/build.sh "$RUNNER_TEMP/wkwebview-host" "$RUNNER_TEMP/cores" | tail -1)
+          mkdir -p out
+          tar -C "$RUNNER_TEMP/cores" -czf "out/wkwebview-$(basename "$core")-macos-arm64.tar.gz" "$(basename "$core")"
+      - uses: actions/upload-artifact@v4
+        with: { name: core-wkwebview-macos-arm64, path: out/*, if-no-files-found: error }
+
+  webview2:
+    runs-on: windows-2025
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      # assemble-core.ps1 records the installed runtime's version.
+      - name: Make sure the WebView2 Runtime is installed
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+          if (-not $pv -or $pv -eq '0.0.0.0') {
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile "$env:RUNNER_TEMP\MicrosoftEdgeWebview2Setup.exe"
+            Start-Process -Wait -FilePath "$env:RUNNER_TEMP\MicrosoftEdgeWebview2Setup.exe" -ArgumentList '/silent', '/install'
+          }
+      - name: Build the host and assemble the core
+        run: |
+          set -x
+          cmake -A x64 -S cores/webview2-host -B build/webview2-host
+          cmake --build build/webview2-host --config Release
+          root=$(cygpath -m "$RUNNER_TEMP")/cores
+          core=$(powershell -NoProfile -ExecutionPolicy Bypass -File cores/webview2-host/assemble-core.ps1 \
+            build/webview2-host/Release/neutron-webview2-host.exe "$root" | tr -d '\r' | tail -1)
+          name=$(basename "$core")
+          mkdir -p out
+          (cd "$root" && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/out/webview2-$name-windows-x64.zip" "$name")
+      - uses: actions/upload-artifact@v4
+        with: { name: core-webview2-windows-x64, path: out/*, if-no-files-found: error }
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [cli, chromium-linux, webkitgtk, wkwebview, webview2]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          version=${GITHUB_REF_NAME#v}
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+          # This version's section of CHANGELOG.md, without its heading.
+          awk -v h="## $version" '$0 == h {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Neutron $version" --notes-file notes.md

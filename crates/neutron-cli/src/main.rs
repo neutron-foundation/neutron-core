@@ -1,5 +1,6 @@
 //! `neutron`: run particles and manage cores.
 //!
+//!   neutron --version
 //!   neutron run <particle dir> [--install-cores] [--debug-port N] [-- host switches...]
 //!   neutron cores list
 //!   neutron cores install <prepared core dir> [--root DIR]
@@ -89,6 +90,10 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     let store = Store::open_default();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        ["--version" | "version"] => {
+            println!("neutron {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         ["run", dir, rest @ ..] => {
             let particle = Particle::load(&PathBuf::from(dir))?;
             let mut options = Options::default();
@@ -282,6 +287,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             }
             Ok(0)
         }
-        _ => Err("usage: neutron run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run] [--scheduled] | schedule install [--exe PATH] [--channel NAME] [--root DIR] | schedule remove | schedule status".into()),
+        _ => Err("usage: neutron --version | run <dir> | resolve <dir> | build <dir> [--out DIR] [--format FORMAT] | cores list | cores install <dir> [--root DIR] | cores remove <engine>-<version> | update [--channel NAME] [--root DIR] [--dry-run] [--scheduled] | schedule install [--exe PATH] [--channel NAME] [--root DIR] | schedule remove | schedule status".into()),
     }
 }
