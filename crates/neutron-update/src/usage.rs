@@ -46,6 +46,9 @@ pub fn record_use(data_dir: &Path, particle_id: &str, core: &CoreInfo, now: u64)
     usage.cores.retain(|_, t| now.saturating_sub(*t) < GC_AGE);
     usage.cores.insert(InstalledCore::dir_name(core), now);
     usage.last = Some(UsedCore { engine: core.engine.clone(), version: core.version.clone() });
+    if let Some(dir) = path.parent() {
+        crate::create_private_dir(dir)?;
+    }
     write_atomic(&path, &serde_json::to_vec_pretty(&usage).expect("usage serializes"))?;
     Ok(())
 }

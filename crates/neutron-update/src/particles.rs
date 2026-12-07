@@ -58,70 +58,109 @@ pub fn versions_dir(data: &Path, id: &str, source: &PackageSource) -> PathBuf {
     versions_root(data, id).join(source.id())
 }
 
+/// Reads a registrations file. An entry that does not parse is left out,
+/// so it costs only itself; a file that is not a registrations object at
+/// all is `InvalidData`.
 fn read_registrations(path: &Path) -> io::Result<Vec<ParticleRegistration>> {
-    let r: Registrations = serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)?;
-    Ok(r.packages.into_iter().map(|r| ParticleRegistration { source: PackageSource::new(r.source.url, r.source.keys, r.source.channel), ..r }).collect())
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let entries = value.get("packages").and_then(|p| p.as_array()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no packages list"))?;
+    Ok(entries
+        .iter()
+        .filter_map(|e| serde_json::from_value::<ParticleRegistration>(e.clone()).ok())
+        .map(|r| ParticleRegistration { source: PackageSource::new(r.source.url, r.source.keys, r.source.channel), ..r })
+        .collect())
+}
+
+/// Particle `id`'s registration lock, taken exclusively by writers and
+/// shared by readers (Windows cannot replace a file someone has open).
+fn lock(data: &Path, id: &str, exclusive: bool) -> io::Result<fs::File> {
+    let dir = particle_dir(data, id);
+    crate::create_private_dir(&dir)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".update-source.lock"))?;
+    if exclusive { lock.lock()? } else { lock.lock_shared()? }
+    Ok(lock)
+}
+
+/// Whether the package at `path` is gone. Only "not found" counts; any
+/// other error might be passing.
+pub fn package_gone(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 /// Changes particle `id`'s registrations under its lock. An empty list
-/// removes the file.
-fn change(data: &Path, id: &str, f: impl FnOnce(&mut Vec<ParticleRegistration>)) -> io::Result<()> {
+/// removes the file. A file that is not a registrations object at all is
+/// replaced (nothing in it can be kept); any other read error is returned,
+/// so other packages' entries are never dropped.
+fn change<T>(data: &Path, id: &str, f: impl FnOnce(&mut Vec<ParticleRegistration>) -> T) -> io::Result<T> {
     if !crate::usage::valid_id(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid particle ID {id:?}")));
     }
-    let dir = particle_dir(data, id);
-    fs::create_dir_all(&dir)?;
-    let lock = fs::File::create(dir.join(".update-source.lock"))?;
-    lock.lock()?;
-    let path = dir.join(UPDATE_SOURCE_FILE);
+    let _lock = lock(data, id, true)?;
+    let path = particle_dir(data, id).join(UPDATE_SOURCE_FILE);
     let mut list = match read_registrations(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        // A damaged file is replaced: every start writes its own entry again.
-        other => other.unwrap_or_default(),
+        Ok(l) => l,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Vec::new(),
+        Err(e) => return Err(e),
     };
     let before = list.clone();
-    f(&mut list);
-    if list == before {
-        return Ok(());
+    let out = f(&mut list);
+    if list == before && path.is_file() == !list.is_empty() {
+        return Ok(out);
     }
     if list.is_empty() {
         return match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+            _ => Ok(out),
         };
     }
     // A path that is not UTF-8 cannot be recorded.
-    write_atomic(&path, &serde_json::to_vec_pretty(&Registrations { packages: list }).map_err(io::Error::other)?)
+    write_atomic(&path, &serde_json::to_vec_pretty(&Registrations { packages: list }).map_err(io::Error::other)?)?;
+    Ok(out)
 }
 
 /// Records `registration` for particle `id`, replacing the entry for the
 /// same package.
 pub fn register_particle(data: &Path, id: &str, registration: &ParticleRegistration) -> io::Result<()> {
-    change(data, id, |list| {
-        match list.iter_mut().find(|r| r.packaged == registration.packaged) {
-            Some(r) => *r = registration.clone(),
-            None => list.push(registration.clone()),
-        }
+    change(data, id, |list| match list.iter_mut().find(|r| r.packaged == registration.packaged) {
+        Some(r) => *r = registration.clone(),
+        None => list.push(registration.clone()),
     })
 }
 
 /// Forgets the package at `packaged` of particle `id`, so `neutron update`
-/// stops updating it for that package. With `only`, only when its entry
-/// is still exactly that.
-pub fn forget_particle(data: &Path, id: &str, packaged: &Path, only: Option<&ParticleRegistration>) -> io::Result<()> {
-    change(data, id, |list| list.retain(|r| r.packaged != packaged || only.is_some_and(|o| o != r)))
+/// stops updating it for that package.
+pub fn forget_particle(data: &Path, id: &str, packaged: &Path) -> io::Result<()> {
+    change(data, id, |list| list.retain(|r| r.packaged != packaged))
 }
 
-/// Every registered particle with its packages, sorted by ID. A file that
-/// cannot be read is an error in its entry.
+/// Forgets particle `id`'s packages that are gone ([`package_gone`]),
+/// checked under the lock so a start that registers meanwhile is kept.
+/// Returns the forgotten entries.
+pub fn forget_gone_packages(data: &Path, id: &str) -> io::Result<Vec<ParticleRegistration>> {
+    change(data, id, |list| {
+        let (gone, live): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|r| package_gone(&r.packaged));
+        *list = live;
+        gone
+    })
+}
+
+/// Every particle with registered packages or installed updates, sorted
+/// by ID. One with updates but no registrations has an empty list, so its
+/// updates are still cleaned up. A file that cannot be read is an error in
+/// its entry.
 pub fn registered_particles(data: &Path) -> Vec<(String, io::Result<Vec<ParticleRegistration>>)> {
     let Ok(entries) = fs::read_dir(data.join("particles")) else { return Vec::new() };
     let mut out: Vec<_> = entries
         .flatten()
         .filter_map(|e| {
             let id = e.file_name().to_str().filter(|id| crate::usage::valid_id(id))?.to_owned();
-            match read_registrations(&e.path().join(UPDATE_SOURCE_FILE)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            let path = e.path().join(UPDATE_SOURCE_FILE);
+            if !path.exists() && !e.path().join("versions").is_dir() {
+                return None;
+            }
+            let read = lock(data, &id, false).and_then(|_lock| read_registrations(&path));
+            match read {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some((id, Ok(Vec::new()))),
                 other => Some((id, other)),
             }
         })
@@ -251,13 +290,31 @@ mod tests {
         assert_eq!(chat, &[newer.clone(), image.clone()]);
         // Keys come back normalized, as PackageSource compares them.
         assert_eq!(chat[0].source.keys, ["ab".repeat(32)]);
-        // A stale entry is not forgotten once the package registered again.
-        forget_particle(data, "com.example.chat", Path::new("/opt/chat"), Some(&deb)).unwrap();
-        forget_particle(data, "com.example.chat", Path::new("/opt/chat"), None).unwrap();
+        forget_particle(data, "com.example.chat", Path::new("/opt/chat")).unwrap();
+        forget_particle(data, "com.example.chat", Path::new("/opt/chat")).unwrap();
         assert_eq!(registered_particles(data)[1].1.as_ref().unwrap(), std::slice::from_ref(&image));
-        forget_particle(data, "com.example.chat", Path::new("/home/u/Chat.AppImage"), None).unwrap();
+        forget_particle(data, "com.example.chat", Path::new("/home/u/Chat.AppImage")).unwrap();
         assert!(!data.join("particles/com.example.chat").join(UPDATE_SOURCE_FILE).exists());
+        // Its updates are still visited, to be cleaned up.
+        fs::create_dir_all(versions_root(data, "com.example.chat")).unwrap();
+        assert!(registered_particles(data).iter().any(|(id, l)| id == "com.example.chat" && l.as_ref().is_ok_and(|l| l.is_empty())));
         assert_ne!(versions_dir(data, "com.example.chat", &deb.source), versions_dir(data, "com.example.chat", &image.source));
+    }
+
+    #[test]
+    fn a_damaged_entry_costs_only_itself() {
+        let tmp = tempdir();
+        let data = tmp.path();
+        let (a, b) = (registration("https://a.example", "/opt/a"), registration("https://b.example", "/opt/b"));
+        register_particle(data, "com.example.chat", &a).unwrap();
+        register_particle(data, "com.example.chat", &b).unwrap();
+        let path = data.join("particles/com.example.chat").join(UPDATE_SOURCE_FILE);
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        v["packages"][1].as_object_mut().unwrap().remove("version");
+        fs::write(&path, v.to_string()).unwrap();
+        let c = registration("https://c.example", "/opt/c");
+        register_particle(data, "com.example.chat", &c).unwrap();
+        assert_eq!(registered_particles(data)[0].1.as_ref().unwrap(), &[a, c]);
     }
 
     #[test]

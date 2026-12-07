@@ -76,7 +76,7 @@ pub fn fetch_manifest(manifest_url: &str, trusted: &[PublicKey], channel: &str, 
 /// it. Downloads and extracted trees live there between verification and
 /// install, so another user who can write it could swap them.
 fn private_work_dir(work_dir: &Path) -> Result<tempfile::TempDir> {
-    fs::create_dir_all(work_dir)?;
+    crate::create_private_dir(work_dir)?;
     // tempdir_in creates a fresh 0700 directory owned by this user.
     let work = tempfile::Builder::new().prefix(".neutron-update-").tempdir_in(work_dir)?;
     #[cfg(unix)]
@@ -344,7 +344,7 @@ pub fn install_particle(release: &ParticleRelease, dest: &Path, work_dir: &Path,
         return Err(Error::Io(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", dest.display()))));
     }
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    crate::create_private_dir(parent)?;
     let work = private_work_dir(work_dir)?;
     let file = download_verified(&release.archive, work.path())?;
     // Staging lives beside `dest` so the final rename stays on one

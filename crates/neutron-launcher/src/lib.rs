@@ -234,7 +234,7 @@ fn resolve_any(reqs: &[EngineRequirement], store: &Store) -> Result<InstalledCor
 
 fn host_command(particle: &Particle, core: &InstalledCore, options: &Options) -> Result<Command, String> {
     let profile = particle.profile_dir();
-    std::fs::create_dir_all(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
+    neutron_manager::create_private_dir(&profile).map_err(|e| format!("{}: {e}", profile.display()))?;
     // On macOS the particle's own app bundle gives it its name in the menu
     // bar, Dock, and permission prompts.
     let host = if cfg!(target_os = "macos") && core.info.bundle_host { mac_bundle::prepare(particle, &core.host_path())? } else { core.host_path() };
@@ -315,7 +315,7 @@ fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCo
     let mut host = Peer::spawn(host_command(particle, core, options)?, Pipes::Stdio, tx.clone(), Input::Host, || Input::HostClosed)?;
     let mut backend = None;
     if let Some(runtime) = runtime {
-        let spawned = std::fs::create_dir_all(data_dir_of(particle))
+        let spawned = neutron_manager::create_private_dir(&data_dir_of(particle))
             .map_err(|e| e.to_string())
             .and_then(|_| Peer::spawn(backend_command(particle, runtime), Pipes::Dedicated, tx.clone(), Input::Backend, || Input::BackendClosed));
         match spawned {

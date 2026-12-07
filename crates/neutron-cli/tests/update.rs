@@ -575,4 +575,19 @@ fn packaged_particle_updates_from_its_channel() {
     assert!(text(&out).contains(&format!("removed the updates of {id}")), "{}", text(&out));
     assert!(!versions.exists() || listed().is_empty());
     assert!(!env.dir.join("data/particles").join(id).join("update-source.json").exists());
+
+    // A package that stops naming a channel forgets itself on its start;
+    // the next update still removes what that channel installed.
+    fs::create_dir_all(package.join("app")).unwrap();
+    fs::write(package.join("particle.json"), particle_json("1.0.0")).unwrap();
+    fs::write(package.join(".neutron-channel.json"), channel.to_string()).unwrap();
+    start();
+    let out = neutron(&["update"]);
+    assert_eq!(listed(), ["1.3.0"], "{}", text(&out));
+    fs::remove_file(package.join(".neutron-channel.json")).unwrap();
+    start();
+    assert!(!env.dir.join("data/particles").join(id).join("update-source.json").exists());
+    let out = neutron(&["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(listed().is_empty(), "{:?} {}", listed(), text(&out));
 }

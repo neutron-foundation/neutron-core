@@ -15,7 +15,7 @@ mod usage;
 
 pub use fetch::{download_verified, download_verified_with, extract_tar_gz, fetch_bytes, fetch_manifest, install_core, install_core_with, install_particle};
 pub use particles::{
-    channel_dirs, forget_particle, lease_particle, particle_versions, register_particle, registered_particles, remove_particle_version, versions_dir,
+    channel_dirs, forget_gone_packages, forget_particle, package_gone, lease_particle, particle_versions, register_particle, registered_particles, remove_particle_version, versions_dir,
     versions_root, ParticleLease,
     ParticleRegistration, UPDATE_SOURCE_FILE,
 };
@@ -120,6 +120,8 @@ pub fn unix_now() -> u64 {
 
 /// Writes a file by writing a sibling temporary file and renaming it over
 /// the target, so readers never see a partial file.
+pub use neutron_manager::create_private_dir;
+
 /// Runs `f` holding `root`'s metadata lock, which every read-modify-write
 /// of `channels.json`, `sources.json`, and `revoked.json` takes, so
 /// concurrent updaters and first starts never drop each other's entries.

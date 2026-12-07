@@ -248,7 +248,15 @@ fn update_app_channels(store: &Store, data_dir: &Path, dry_run: bool) -> bool {
     let platform = current_platform();
     // Packaged particles registered for updates, from their packages'
     // channels (selfupdate.rs).
-    let (particles, mut failed) = crate::selfupdate::registered(data_dir, dry_run);
+    // Under install.lock: another updater may be installing into a channel
+    // directory this would remove.
+    let (particles, mut failed) = match std::fs::File::create(state.join("install.lock")).and_then(|f| f.lock().map(|()| f)) {
+        Ok(_lock) => crate::selfupdate::registered(data_dir, dry_run),
+        Err(e) => {
+            eprintln!("neutron: locking {}: {e}", state.display());
+            (Vec::new(), true)
+        }
+    };
     let mut sources = sources_in_use(&store.list());
     for (_, r) in &particles {
         if !sources.contains(&r.source) {

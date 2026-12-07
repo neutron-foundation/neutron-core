@@ -16,7 +16,7 @@
 use crate::bootstrap::{channel_file, package_channel, package_source, CHANNEL_FILE};
 use neutron_launcher::particle::{data_dir, Particle};
 use neutron_update::{
-    channel_dirs, forget_particle, install_particle, lease_particle, particle_versions, register_particle, registered_particles, remove_particle_version,
+    channel_dirs, forget_gone_packages, forget_particle, install_particle, package_gone, lease_particle, particle_versions, register_particle, registered_particles, remove_particle_version,
     versions_dir, versions_root, Error, Manifest, PackageSource, ParticleLease, ParticleRegistration, UPDATE_SOURCE_FILE,
 };
 use semver::Version;
@@ -48,7 +48,8 @@ pub fn choose(packaged: &Particle) -> Option<(Particle, ParticleLease)> {
     let exe = std::env::current_exe().ok();
     let package = match crate::schedule::this_exe() {
         Ok(stable) if Some(&stable) != exe.as_ref() => stable,
-        _ => std::path::absolute(&packaged.dir).unwrap_or_else(|_| packaged.dir.clone()),
+        // One spelling per package, whatever path or symlink started it.
+        _ => fs::canonicalize(&packaged.dir).or_else(|_| std::path::absolute(&packaged.dir)).unwrap_or_else(|_| packaged.dir.clone()),
     };
     let (source, version) = match (package_channel(&packaged.dir), Version::parse(&packaged.version)) {
         (Ok(Some((s, name))), Ok(version)) => (package_source(&s, &name), version),
@@ -63,7 +64,7 @@ pub fn choose(packaged: &Particle) -> Option<(Particle, ParticleLease)> {
             // This package no longer updates: stop `neutron update` from
             // fetching versions it never runs.
             if data.join("particles").join(&packaged.id).join(UPDATE_SOURCE_FILE).is_file() {
-                if let Err(e) = forget_particle(&data, &packaged.id, &package, None) {
+                if let Err(e) = forget_particle(&data, &packaged.id, &package) {
                     eprintln!("neutron: {}: {e}", packaged.name);
                 }
             }
@@ -153,64 +154,63 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// The channel IDs that particle `id`'s registered packages name now.
-fn wanted_channels(data: &Path, id: &str) -> Option<Vec<String>> {
-    match registered_particles(data).into_iter().find(|(i, _)| i == id) {
-        None => Some(Vec::new()),
-        Some((_, Ok(list))) => Some(list.iter().map(|r| r.source.id()).collect()),
-        Some((_, Err(_))) => None,
-    }
-}
-
-/// The installed packages of registered particles, for `neutron update`.
-/// A package that is gone is forgotten, and the updates of a channel that
-/// no installed package names any more are removed. Returns the packages
-/// as (particle ID, registration), and whether anything failed.
+/// The installed packages of registered particles, for `neutron update`,
+/// which holds `install.lock` meanwhile, so no other updater installs into
+/// a channel directory this removes. A package that is gone is forgotten,
+/// and the updates of a channel that no installed package names any more
+/// are removed, but never one in use, and the channel directory only once
+/// it is empty. Returns the packages as (particle ID, registration), and
+/// whether anything failed.
 pub fn registered(data: &Path, dry_run: bool) -> (Vec<(String, ParticleRegistration)>, bool) {
     let mut failed = false;
     let mut out = Vec::new();
     for (id, list) in registered_particles(data) {
-        let list = match list {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("neutron: particle {id}: {UPDATE_SOURCE_FILE}: {e}");
-                failed = true;
-                continue;
-            }
-        };
-        let (live, gone): (Vec<_>, Vec<_>) = list.into_iter().partition(|r| fs::symlink_metadata(&r.packaged).is_ok());
-        for r in &gone {
-            if dry_run {
+        if let Err(e) = list {
+            eprintln!("neutron: particle {id}: {UPDATE_SOURCE_FILE}: {e}");
+            failed = true;
+            continue;
+        }
+        let live: Vec<ParticleRegistration> = if dry_run {
+            let (live, gone): (Vec<_>, Vec<_>) = list.unwrap_or_default().into_iter().partition(|r| !package_gone(&r.packaged));
+            for r in gone {
                 println!("would forget {id} at {}: it is gone", r.packaged.display());
-                continue;
             }
-            // Only if no start registered it again meanwhile.
-            if let Err(e) = forget_particle(data, &id, &r.packaged, Some(r)) {
+            live
+        } else {
+            // Checked under the registration lock, so a start that
+            // registers meanwhile is kept.
+            if let Err(e) = forget_gone_packages(data, &id) {
                 eprintln!("neutron: particle {id}: {e}");
                 failed = true;
+                continue;
             }
-        }
+            match registered_particles(data).into_iter().find(|(i, _)| *i == id) {
+                Some((_, Ok(l))) => l,
+                None => Vec::new(),
+                Some((_, Err(e))) => {
+                    eprintln!("neutron: particle {id}: {UPDATE_SOURCE_FILE}: {e}");
+                    failed = true;
+                    continue;
+                }
+            }
+        };
         for (name, dir) in channel_dirs(data, &id) {
-            // Read again, so a package registered meanwhile keeps its updates.
-            let keep = if dry_run { live.iter().any(|r| r.source.id() == name) } else { wanted_channels(data, &id).is_none_or(|w| w.contains(&name)) };
-            if keep {
+            if live.iter().any(|r| r.source.id() == name) {
                 continue;
             }
             if dry_run {
                 println!("would remove the updates of {id} from channel {name}: no installed package names it");
                 continue;
             }
-            let mut removed = true;
             for (v, version) in particle_versions(&dir) {
                 if let Err(e) = remove_particle_version(&version) {
                     eprintln!("neutron: not removing particle {id} {v}: {e}");
-                    removed = false;
                     failed |= e.kind() != io::ErrorKind::ResourceBusy;
                 }
             }
-            // Kept while a version is in use, so the next run tries again.
-            if removed {
-                let _ = fs::remove_dir_all(&dir);
+            // A version still in use keeps the directory until next time.
+            sweep(&dir);
+            if fs::remove_dir(&dir).is_ok() {
                 println!("removed the updates of {id} from channel {name}: no installed package names it");
             }
         }
@@ -247,7 +247,6 @@ pub fn update(source: &PackageSource, manifest: &Manifest, particles: &[(String,
     }
     for (id, packaged) in oldest {
         let versions = versions_dir(data, id, source);
-        sweep(&versions_root(data, id));
         sweep(&versions);
         let mut newest = particle_versions(&versions).into_iter().map(|(v, _)| v).rfind(|v| *v > packaged);
         if let Some(release) = manifest.particles.iter().find(|p| p.id == id) {

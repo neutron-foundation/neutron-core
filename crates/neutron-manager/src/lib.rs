@@ -354,6 +354,17 @@ pub fn read_core(dir: &Path) -> Option<InstalledCore> {
 
 /// Engine names: lowercase letters, digits, `_` and `-`, starting with a
 /// letter or digit.
+/// Creates `dir` and its missing parents, each only this user can open
+/// (0700 on Unix, whatever the umask). For per-user state that update
+/// checks require to be private, such as the particle data directory.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 pub fn valid_engine(engine: &str) -> bool {
     engine.len() <= 64
         && engine.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
