@@ -1091,6 +1091,63 @@ class Tray extends Emitter {
 	}
 }
 
+// ---- autoUpdater -----------------------------------------------------------
+
+// Neutron installs a packaged app's updates itself, from the channel the
+// package names (`neutron build --update-url`), with `neutron update` on a
+// schedule. The launcher announces one once it is installed
+// (app.updateReady), which is Electron's 'update-downloaded'.
+// quitAndInstall() restarts into it.
+class AutoUpdater extends Emitter {
+	constructor() {
+		super('autoUpdater', ['checking-for-update', 'update-available', 'update-not-available', 'update-downloaded', 'before-quit-for-update'])
+		this._feedURL = ''
+		this._ready = null // the version of an installed update
+	}
+	setFeedURL(options) {
+		this._feedURL = typeof options === 'string' ? options : (options?.url ?? '')
+		warn("autoUpdater.setFeedURL() is ignored by Neutron: updates come from the package's channel (neutron build --update-url)")
+	}
+	getFeedURL() {
+		return this._feedURL
+	}
+	// Neutron checks on its own schedule; this reports what it installed.
+	checkForUpdates() {
+		setImmediate(() => {
+			this.emit('checking-for-update')
+			if (this._ready) this._downloaded()
+			else this.emit('update-not-available')
+		})
+	}
+	_downloaded() {
+		this.emit('update-available')
+		this.emit('update-downloaded', makeEvent(), '', this._ready, new Date(), this._feedURL)
+	}
+	quitAndInstall() {
+		if (!this._ready) {
+			const e = new Error("No update available, can't quit and install")
+			if (this.listenerCount('error') > 0) this.emit('error', e)
+			else report(e)
+			return
+		}
+		this.emit('before-quit-for-update')
+		// Not preventable here, as in Electron.
+		app.emit('before-quit', makeEvent())
+		app.emit('will-quit', makeEvent())
+		quitting = true
+		api.app.restart().catch(report)
+	}
+}
+
+const autoUpdater = strict(new AutoUpdater(), 'autoUpdater')
+
+api.app.on('update-ready', ({ version }) => {
+	autoUpdater._ready = version
+	// An app that does not use autoUpdater gets Neutron's restart prompt.
+	if (autoUpdater.listenerCount('update-downloaded') > 0) autoUpdater._downloaded()
+	else api.app.promptRestart().catch(report)
+})
+
 // ---- exports ---------------------------------------------------------------
 // One `exports.X =` per name so `import { X } from 'electron'` works.
 
@@ -1103,8 +1160,8 @@ exports.clipboard = clipboard
 exports.Menu = strict(Menu, 'Menu')
 exports.MenuItem = strict(MenuItem, 'MenuItem')
 exports.Tray = strict(Tray, 'Tray')
+exports.autoUpdater = autoUpdater
 
-exports.autoUpdater = unsupportedModule('autoUpdater')
 exports.BaseWindow = unsupportedModule('BaseWindow')
 exports.BrowserView = unsupportedModule('BrowserView')
 exports.contentTracing = unsupportedModule('contentTracing')

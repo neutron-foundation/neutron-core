@@ -130,6 +130,10 @@ export class FakeLauncher extends EventEmitter {
 				this.quitRequested = true
 				respond({})
 				return setImmediate(() => this.child.stdin.end())
+			case 'app.restart':
+				this.restartRequested = true
+				respond({})
+				return setImmediate(() => this.child.stdin.end())
 			case 'app.promptRestart':
 				return respond({ restart: false })
 			case 'shell.openExternal':

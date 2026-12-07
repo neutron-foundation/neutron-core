@@ -478,3 +478,27 @@ test("app.updateReady: without an 'update-ready' listener the app asks the user 
 		}
 	}
 })
+
+test('autoUpdater maps onto app.updateReady and app.restart', async (t) => {
+	// Without autoUpdater listeners, Neutron's restart prompt is used.
+	const plain = new FakeLauncher(path.join(fixtures, 'autoupdate'), 'main.js')
+	t.after(() => plain.kill())
+	plain.ready()
+	await plain.waitForLine('ready')
+	plain.event('app.updateReady', { version: '2.0.0' })
+	await plain.waitFor((m) => m.method === 'app.promptRestart')
+
+	const l = new FakeLauncher(path.join(fixtures, 'autoupdate'), 'main.js', { env: { USE_UPDATER: '1' } })
+	t.after(() => l.kill())
+	l.ready()
+	// quitAndInstall before an update is an error; a check finds nothing.
+	assert.equal(await l.waitForLine('error '), "error No update available, can't quit and install")
+	assert.equal(await l.waitForLine('update-not-available'), 'update-not-available')
+	l.event('app.updateReady', { version: '2.0.0' })
+	assert.equal(await l.waitForLine('update-downloaded '), 'update-downloaded 2.0.0')
+	await l.waitFor((m) => m.method === 'app.restart')
+	assert.ok(!l.received.some((m) => m.method === 'app.promptRestart'))
+	assert.ok(l.stderr.indexOf('fixture: update-available') < l.stderr.indexOf('fixture: update-downloaded'))
+	assert.ok(l.stderr.indexOf('fixture: before-quit-for-update') < l.stderr.indexOf('fixture: before-quit\n'))
+	assert.match(l.stderr, /setFeedURL\(\) is ignored/)
+})
