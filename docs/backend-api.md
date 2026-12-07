@@ -29,9 +29,9 @@ Requests the launcher answers itself:
 
 Any other method gets `unknown_method`.
 
-A tray `menu` uses the item format in `docs/protocol.md` ("Menus"); clicking a checkbox flips its `checked`.
+A tray `menu` uses the item format in `docs/protocol.md` ("Menus"); clicking a checkbox flips its `checked`. No two items of a tray menu may have the same `id` (`bad_params`): the launcher reports a click, and finds the checkbox to flip, by its `id`.
 
-The tray belongs to the OS, not the engine, so the launcher owns it and it works with every core. On Linux it is a StatusNotifierItem on the session D-Bus, which KDE, most other desktops, and GNOME with the AppIndicator extension show; `tray.set` fails with `unsupported` when no StatusNotifierWatcher is running. On Windows it is a notification area icon: a left click sends `tray.clicked`, a right click opens the menu. On macOS it is a menu bar status item: with a menu, a click opens the menu (as for every status item) and no `tray.clicked` is sent; without one, a click sends `tray.clicked`, and without an icon the item shows the particle's name. The macOS launcher runs AppKit's event loop on its main thread for this, without a Dock icon. The icon disappears when the particle exits.
+The tray belongs to the OS, not the engine, so the launcher owns it and it works with every core. On Linux it is a StatusNotifierItem on the session D-Bus, which KDE, most other desktops, and GNOME with the AppIndicator extension show; `tray.set` fails with `unsupported` when no StatusNotifierWatcher is running. On Windows it is a notification area icon: a left click sends `tray.clicked`, a right click opens the menu. While the icon exists, asking the launcher to close (`WM_CLOSE` to its hidden tray window, which `taskkill` without `/F` sends) quits the particle as `app.quit` does. On macOS it is a menu bar status item: with a menu, a click opens the menu (as for every status item) and no `tray.clicked` is sent; without one, a click sends `tray.clicked`, and without an icon the item shows the particle's name. The macOS launcher runs AppKit's event loop on its main thread for this, without a Dock icon. The icon disappears when the particle exits.
 
 ## Launcher to backend
 

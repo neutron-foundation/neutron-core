@@ -428,12 +428,15 @@ fn relay(particle: &Particle, core: &InstalledCore, runtime: Option<&InstalledCo
                 }
             }
             Input::Backend(m) => relay.on_backend(m, &mut host, backend.as_mut().expect("backend")),
-            Input::Tray(event) => {
-                if let Some(b) = backend.as_mut() {
-                    let (name, params) = event.to_message();
-                    b.send(&Message::Event { name, params });
+            Input::Tray(event) => match event.to_message() {
+                Some((name, params)) => {
+                    if let Some(b) = backend.as_mut() {
+                        b.send(&Message::Event { name, params });
+                    }
                 }
-            }
+                // The OS asked the launcher to close.
+                None => relay.quit(&mut host),
+            },
             Input::UpdateReady(version) => {
                 relay.update = Some(version.clone());
                 match backend.as_mut() {

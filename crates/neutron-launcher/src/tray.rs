@@ -10,6 +10,7 @@
 
 use neutron_protocol as protocol;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Most items in a menu, counting submenus.
@@ -27,14 +28,15 @@ pub enum Item {
     Submenu { label: String, enabled: bool, items: Vec<Item> },
 }
 
-/// Parses and checks a `menu` array. Items need a string `id` (except
-/// separators and submenus) and a `label`.
+/// Parses and checks a `menu` array. Items need a `label` and (except
+/// separators and submenus) a string `id` that no other item of the menu
+/// has: a click is reported, and a checkbox found and flipped, by its id.
 pub fn parse_menu(menu: &Value) -> Result<Vec<Item>, Value> {
-    let mut count = 0;
-    parse_items(menu, 1, &mut count)
+    let (mut count, mut ids) = (0, HashSet::new());
+    parse_items(menu, 1, &mut count, &mut ids)
 }
 
-fn parse_items(menu: &Value, depth: usize, count: &mut usize) -> Result<Vec<Item>, Value> {
+fn parse_items<'a>(menu: &'a Value, depth: usize, count: &mut usize, ids: &mut HashSet<&'a str>) -> Result<Vec<Item>, Value> {
     let bad = |m: String| protocol::error("bad_params", m);
     let Some(list) = menu.as_array() else { return Err(bad("menu must be an array".into())) };
     if depth > MAX_DEPTH {
@@ -54,10 +56,14 @@ fn parse_items(menu: &Value, depth: usize, count: &mut usize) -> Result<Vec<Item
         let label = item["label"].as_str().ok_or_else(|| bad("menu item without a label".into()))?.to_owned();
         let enabled = item["enabled"].as_bool().unwrap_or(true);
         if let Some(sub) = item.get("submenu") {
-            out.push(Item::Submenu { label, enabled, items: parse_items(sub, depth + 1, count)? });
+            out.push(Item::Submenu { label, enabled, items: parse_items(sub, depth + 1, count, ids)? });
             continue;
         }
-        let id = item["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or_else(|| bad(format!("menu item {label:?} needs an id")))?.to_owned();
+        let id = item["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or_else(|| bad(format!("menu item {label:?} needs an id")))?;
+        if !ids.insert(id) {
+            return Err(bad(format!("two menu items have the id {id:?}")));
+        }
+        let id = id.to_owned();
         out.push(match kind {
             "normal" => Item::Normal { id, label, enabled },
             "checkbox" => Item::Checkbox { id, label, enabled, checked: item["checked"].as_bool().unwrap_or(false) },
@@ -75,15 +81,20 @@ pub enum TrayEvent {
     Clicked,
     /// A menu item was chosen. `checked` is the checkbox's new state.
     MenuClicked { id: String, checked: Option<bool> },
+    /// The OS asked the launcher to close, through the tray's window on
+    /// Windows (as `taskkill` does). The launcher quits the particle.
+    CloseRequested,
 }
 
 impl TrayEvent {
-    pub fn to_message(&self) -> (String, Value) {
-        match self {
+    /// The event the backend gets, if this is one for the backend.
+    pub fn to_message(&self) -> Option<(String, Value)> {
+        Some(match self {
             TrayEvent::Clicked => ("tray.clicked".into(), json!({})),
             TrayEvent::MenuClicked { id, checked: None } => ("tray.menuClicked".into(), json!({ "id": id })),
             TrayEvent::MenuClicked { id, checked: Some(c) } => ("tray.menuClicked".into(), json!({ "id": id, "checked": c })),
-        }
+            TrayEvent::CloseRequested => return None,
+        })
     }
 }
 
@@ -160,6 +171,7 @@ struct Rgba {
     pixels: Vec<u8>,
 }
 
+/// Decodes an icon from `read_icon`, which bounds its size.
 #[cfg(any(target_os = "linux", windows))]
 fn decode_png(png_bytes: &[u8]) -> Result<Rgba, Value> {
     let bad = |m: String| protocol::error("bad_params", format!("icon: {m}"));
@@ -168,9 +180,6 @@ fn decode_png(png_bytes: &[u8]) -> Result<Rgba, Value> {
     let mut reader = decoder.read_info().map_err(|e| bad(e.to_string()))?;
     let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| bad("too large".into()))?];
     let frame = reader.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
-    if frame.width > 1024 || frame.height > 1024 {
-        return Err(bad("larger than 1024x1024".into()));
-    }
     let pixels = match frame.color_type {
         png::ColorType::Rgba => buf[..frame.buffer_size()].to_vec(),
         png::ColorType::GrayscaleAlpha => buf[..frame.buffer_size()].chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
@@ -351,15 +360,16 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{toggle, Item, Spec, TrayEvent};
+    use dispatch2::DispatchQueue;
     use neutron_protocol as protocol;
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn, NSEventMask, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-        NSStatusItem, NSVariableStatusItemLength,
+        NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+        NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSObject, NSSize, NSString};
+    use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSObject, NSPoint, NSSize, NSString};
     use serde_json::Value;
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -367,22 +377,61 @@ mod imp {
     /// Set while the main thread runs AppKit's loop in `run_on_worker`.
     static LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 
+    /// How long the loop waits for an event before it looks again whether
+    /// the worker has ended. `Finished` wakes it at once; this is only for
+    /// a wake-up that got lost.
+    const WAKE_AT_LEAST_EVERY: f64 = 10.0;
+
+    /// Held by the worker while `f` runs. Dropped when `f` returns or
+    /// panics, it tells the main thread's loop to end.
+    struct Finished<'a>(&'a AtomicBool);
+
+    impl Drop for Finished<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            // The loop waits for an event, so post one. Only the main
+            // thread may, and its queue runs while it waits.
+            DispatchQueue::main().exec_async(|| {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                    NSEventType::ApplicationDefined,
+                    NSPoint::new(0.0, 0.0),
+                    NSEventModifierFlags::empty(),
+                    0.0,
+                    0,
+                    None,
+                    0,
+                    0,
+                    0,
+                );
+                if let Some(event) = event {
+                    NSApplication::sharedApplication(mtm).postEvent_atStart(&event, true);
+                }
+            });
+        }
+    }
+
     pub fn run_on_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         let Some(mtm) = MainThreadMarker::new() else { return f() };
         let app = NSApplication::sharedApplication(mtm);
         // No Dock icon and no menu bar: the launcher stays in the background.
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         app.finishLaunching();
+        let done = AtomicBool::new(false);
         LOOP_RUNNING.store(true, Ordering::SeqCst);
         let result = std::thread::scope(|scope| {
-            let worker = scope.spawn(f);
+            let worker = scope.spawn(|| {
+                // Dropped after everything in `f`, also when `f` panics, so
+                // the loop still runs for a tray dropped while unwinding.
+                let _finished = Finished(&done);
+                f()
+            });
             // Waiting for events also runs blocks on the main queue, which
-            // is how the worker reaches the tray. is_finished, unlike a flag
-            // set after f returns, is also true when f panics.
-            while !worker.is_finished() {
+            // is how the worker reaches the tray.
+            while !done.load(Ordering::SeqCst) {
                 // As [NSApp run] does, drain what AppKit autoreleases each turn.
                 autoreleasepool(|_| {
-                    let until = NSDate::dateWithTimeIntervalSinceNow(0.25);
+                    let until = NSDate::dateWithTimeIntervalSinceNow(WAKE_AT_LEAST_EVERY);
                     // SAFETY: NSDefaultRunLoopMode is a constant AppKit defines.
                     let mode = unsafe { NSDefaultRunLoopMode };
                     if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
@@ -526,7 +575,13 @@ mod imp {
     }
 
     /// Runs `f` on the main thread (inline when already on it) and waits.
+    /// From another thread it waits forever unless `main_reachable`.
     use dispatch2::run_on_main as on_main;
+
+    /// Whether `on_main` returns: this is the main thread, or its loop runs.
+    fn main_reachable() -> bool {
+        LOOP_RUNNING.load(Ordering::SeqCst) || MainThreadMarker::new().is_some()
+    }
 
     /// Made only by `new`, which sets STATE; at most one at a time.
     pub struct Tray(());
@@ -553,6 +608,9 @@ mod imp {
         }
 
         pub fn update(&self, spec: Spec) -> Result<(), Value> {
+            if !main_reachable() {
+                return Err(protocol::error("internal", "the tray's event loop has ended"));
+            }
             on_main(move |mtm| {
                 STATE.with_borrow_mut(|state| {
                     let s = state.as_mut().expect("a Tray has a state");
@@ -568,6 +626,11 @@ mod imp {
 
     impl Drop for Tray {
         fn drop(&mut self) {
+            // After the loop, only the main thread can remove the item;
+            // elsewhere it stays until the process ends.
+            if !main_reachable() {
+                return;
+            }
             on_main(|_| {
                 if let Some(s) = STATE.take() {
                     NSStatusBar::systemStatusBar().removeStatusItem(&s.item);
@@ -590,6 +653,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
@@ -627,7 +691,8 @@ mod imp {
         s.encode_utf16().chain([0]).collect()
     }
 
-    /// An icon of the small-icon size from straight RGBA.
+    /// An icon of the small-icon size from straight RGBA. That size follows
+    /// the display's scale because the tray thread is DPI-aware (see `run`).
     fn make_icon(image: &Rgba) -> Option<HICON> {
         // SAFETY: plain GDI calls; `bits` points to size*size*4 bytes.
         unsafe {
@@ -788,9 +853,14 @@ mod imp {
                 _ => {}
             },
             WM_COMMANDS => run_commands(hwnd),
-            // The window is top-level, so others can send it WM_CLOSE; only
-            // Tray's drop may close it.
-            WM_CLOSE => {}
+            // The window is top-level, so others can ask it to close, as
+            // `taskkill` does: that quits the particle. The window itself
+            // stays until Tray's drop, which waits for this thread.
+            WM_CLOSE => STATE.with_borrow(|s| {
+                if let Some(s) = s {
+                    (s.events)(TrayEvent::CloseRequested);
+                }
+            }),
             // However the window goes, the icon goes and the thread ends, so
             // Tray's drop never waits on a thread that cannot quit.
             WM_DESTROY => {
@@ -816,6 +886,11 @@ mod imp {
     fn run(spec: Spec, image: Option<Rgba>, events: Box<dyn Fn(TrayEvent) + Send>, commands: Receiver<Command>, ready: Sender<Result<usize, Value>>) {
         // SAFETY: plain window calls on this thread's own window.
         unsafe {
+            // The launcher is not DPI-aware, so Windows would tell this
+            // thread that small icons are 16 pixels at every display scale
+            // and stretch the icon and menu. Where this fails (before
+            // Windows 10 1703), they stay stretched.
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let class = wide("NeutronTray");
             let instance = GetModuleHandleW(null());
             let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -947,6 +1022,7 @@ mod tests {
             json!([{ "label": "no id" }]),
             json!([{ "id": "x" }]),
             json!([{ "id": "x", "label": "x", "type": "radio" }]),
+            json!([{ "id": "x", "label": "a" }, { "label": "More", "submenu": [{ "id": "x", "label": "b", "type": "checkbox" }] }]),
             json!([{ "label": "a", "submenu": [{ "label": "b", "submenu": [{ "label": "c", "submenu": [{ "label": "d", "submenu": [] }] }] }] }]),
             Value::Array(vec![json!({ "type": "separator" }); MAX_ITEMS + 1]),
         ] {
@@ -978,12 +1054,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("p")).unwrap();
         let header = |w: u32, h: u32| [&b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..], &w.to_be_bytes(), &h.to_be_bytes(), b"rest"].concat();
         std::fs::write(dir.join("p/icon.png"), header(1024, 16)).unwrap();
-        std::fs::write(dir.join("p/huge.png"), header(16, 1025)).unwrap();
+        std::fs::write(dir.join("p/tall.png"), header(16, 1025)).unwrap();
+        std::fs::write(dir.join("p/wide.png"), header(1025, 16)).unwrap();
         std::fs::write(dir.join("p/icon.txt"), b"text").unwrap();
         std::fs::write(dir.join("secret.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         let p = dir.join("p");
         assert!(read_icon(&p, "icon.png").is_ok());
-        for bad in ["icon.txt", "huge.png", "../secret.png", "/etc/passwd", "missing.png"] {
+        for bad in ["icon.txt", "tall.png", "wide.png", "../secret.png", "/etc/passwd", "missing.png"] {
             assert!(read_icon(&p, bad).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();

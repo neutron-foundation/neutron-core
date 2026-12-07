@@ -7,8 +7,7 @@
 use neutron_launcher::tray::{self, Tray, TrayEvent};
 use serde_json::json;
 use std::sync::mpsc;
-#[cfg(windows)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A 2x2 PNG: opaque red and half-transparent blue.
 const ICON: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 66, 13, 12, 48, 6, 0, 62, 89, 6, 251, 192, 228, 254, 123, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
@@ -19,8 +18,11 @@ fn main() {
         return;
     }
     // A panicking relay must end `neutron run`, not leave the macOS event
-    // loop spinning.
+    // loop spinning, and the loop ends with its worker, not some time later
+    // when it next wakes up by itself.
+    let started = Instant::now();
     assert!(std::panic::catch_unwind(|| tray::run_on_worker(|| panic!("expected panic"))).is_err());
+    assert!(started.elapsed() < Duration::from_secs(5), "the event loop ended {:?} after its worker", started.elapsed());
     tray::run_on_worker(check);
     println!("tray: ok");
 }
@@ -67,9 +69,11 @@ fn click_on_windows(events: &mpsc::Receiver<TrayEvent>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
     let hwnd = tray_window();
     assert!(!hwnd.is_null(), "the tray window exists");
-    // Others can close a top-level window; the tray ignores it.
+    // Others can ask a top-level window to close, as `taskkill` does: the
+    // tray reports it, and stays until it is dropped.
     // SAFETY: sending to a live window.
     unsafe { SendMessageW(hwnd, WM_CLOSE, 0, 0) };
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), TrayEvent::CloseRequested);
     assert_eq!(tray_window(), hwnd, "WM_CLOSE leaves the tray window");
     // SAFETY: posting to a live window.
     assert!(unsafe { PostMessageW(hwnd, WM_APP + 1, 1, WM_LBUTTONUP as isize) } != 0);
